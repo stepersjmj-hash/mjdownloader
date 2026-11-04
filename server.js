@@ -554,30 +554,34 @@ function handleAudio(req, res) {
   fs.mkdirSync(tmpDir, { recursive: true });
   const mp3Path = path.join(tmpDir, 'a.mp3');
 
+  // 1) yt-dlp 로 원본 오디오(m4a)만 받고 2) ffmpeg 로 자르기+mp3 변환.
+  //    yt-dlp 의 --download-sections 는 ffmpeg 가 직접 https 로 받아야 해서 NAS 의 static ffmpeg 에선 실패(start 가 있으면 500) → 쓰지 않는다.
+  //    ffmpeg 가 없으면(FFMPEG_PATH null) yt-dlp -x 로 폴백(이때 start 는 --download-sections).
   const args = ['--no-warnings', '--no-part', '--no-playlist',
     '--format', 'bestaudio[ext=m4a]/bestaudio',
-    '-x', '--audio-format', 'mp3', '--audio-quality', '128K',
     ...commonYtDlpArgs(url)];
-  if (start > 0) args.push('--download-sections', `*${start}-inf`, '--force-keyframes-at-cuts');   // 시작 시각부터
+  if (!FFMPEG_PATH) {
+    args.push('-x', '--audio-format', 'mp3', '--audio-quality', '128K');
+    if (start > 0) args.push('--download-sections', `*${start}-inf`, '--force-keyframes-at-cuts');
+  }
   args.push('-o', path.join(tmpDir, 'a.%(ext)s'), url);
   console.log(`[audio] start=${start} ${url}`);
 
-  const child = spawn(YT_DLP_BIN, args);
+  let proc = spawn(YT_DLP_BIN, args);
   let cleanupDone = false;
   function cleanup() {
     if (cleanupDone) return;
     cleanupDone = true;
     fs.rm(tmpDir, { recursive: true, force: true }, () => {});
   }
-  child.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[yt-dlp]', m); });
-  child.on('error', (e) => {
-    console.error('[audio] spawn 오류:', e.message);
-    if (!res.headersSent) { res.writeHead(500, cors); res.end(e.message); }
+  function fail(msg) {
+    console.error('[audio]', msg);
+    if (!res.headersSent) { res.writeHead(500, cors); res.end(msg); }
     cleanup();
-  });
-  child.on('close', (code) => {
+  }
+  function send() {
     if (res.headersSent || cleanupDone) return;
-    if (code !== 0 || !fs.existsSync(mp3Path)) { res.writeHead(500, cors); res.end('오디오 추출 실패 (yt-dlp/ffmpeg)'); cleanup(); return; }
+    if (!fs.existsSync(mp3Path)) return fail('mp3 파일이 만들어지지 않았습니다');
     const stat = fs.statSync(mp3Path);
     const name = (fn || 'audio') + '.mp3';
     res.writeHead(200, {
@@ -588,13 +592,29 @@ function handleAudio(req, res) {
       'Access-Control-Expose-Headers': 'Content-Disposition',
       'Cache-Control': 'no-cache',
     });
-    console.log(`[audio] 전송 ${name} (${Math.round(stat.size / 1024)} KB)`);
+    console.log(`[audio] 전송 ${name} (${Math.round(stat.size / 1024)} KB, start=${start})`);
     const rs = fs.createReadStream(mp3Path);
     rs.pipe(res);
     rs.on('close', cleanup);
     rs.on('error', cleanup);
+  }
+  proc.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[yt-dlp]', m); });
+  proc.on('error', (e) => fail('yt-dlp 실행 오류: ' + e.message));
+  proc.on('close', (code) => {
+    if (res.headersSent || cleanupDone) return;
+    if (code !== 0) return fail('오디오 내려받기 실패 (yt-dlp)');
+    if (!FFMPEG_PATH) return send();
+    const src = fs.readdirSync(tmpDir).find(f => f.startsWith('a.') && f !== 'a.mp3');
+    if (!src) return fail('내려받은 오디오 파일이 없습니다');
+    const fa = ['-y', '-hide_banner', '-loglevel', 'error'];
+    if (start > 0) fa.push('-ss', String(start));             // 시작 시각부터 끝까지
+    fa.push('-i', path.join(tmpDir, src), '-vn', '-codec:a', 'libmp3lame', '-b:a', '128k', mp3Path);
+    proc = spawn(FFMPEG_PATH, fa);
+    proc.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[ffmpeg]', m); });
+    proc.on('error', (e) => fail('ffmpeg 실행 오류: ' + e.message));
+    proc.on('close', (c2) => { if (c2 !== 0) return fail('mp3 변환 실패 (ffmpeg)'); send(); });
   });
-  req.on('close', () => { if (!res.writableEnded) { try { child.kill(); } catch {} cleanup(); } });
+  req.on('close', () => { if (!res.writableEnded) { try { proc.kill(); } catch {} cleanup(); } });
 }
 
 // ─── quickstream: 메타데이터 없이 바로 다운로드 (일괄 다운로드용) ──
