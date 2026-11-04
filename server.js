@@ -536,6 +536,67 @@ function handleStreamTempFile(req, res, opts) {
   });
 }
 
+// ─── /audio: 소리만 mp3(128k) 로 — 하이쮸 플레이어(kids 저장소)가 쓴다 ──────
+// GET /audio?url=<YouTube URL 또는 11자 ID>&start=<초, 선택: 그 지점부터 끝까지>&fn=<파일명, 선택>
+// -x(오디오 추출)는 후처리라 stdout 파이프가 안 되므로 temp 폴더 경유. 원본은 bestaudio(m4a 130k 정도)라 128k 가 상한.
+const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+function handleAudio(req, res) {
+  const qs    = parseUrl(req.url).searchParams;
+  let   url   = (qs.get('url') || '').trim();
+  const start = Math.max(0, Math.floor(Number(qs.get('start')) || 0));
+  const fn    = (qs.get('fn') || '').replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim().slice(0, 120);
+  const cors  = { 'Access-Control-Allow-Origin': '*' };
+  if (YT_ID_RE.test(url)) url = 'https://www.youtube.com/watch?v=' + url;
+  if (!isSupportedUrl(url)) { res.writeHead(400, cors); res.end('url 파라미터 필요 (YouTube URL 또는 영상 ID)'); return; }
+
+  const uniq   = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  const tmpDir = path.join(os.tmpdir(), `reelsnap_audio_${uniq}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const mp3Path = path.join(tmpDir, 'a.mp3');
+
+  const args = ['--no-warnings', '--no-part', '--no-playlist',
+    '--format', 'bestaudio[ext=m4a]/bestaudio',
+    '-x', '--audio-format', 'mp3', '--audio-quality', '128K',
+    ...commonYtDlpArgs(url)];
+  if (start > 0) args.push('--download-sections', `*${start}-inf`, '--force-keyframes-at-cuts');   // 시작 시각부터
+  args.push('-o', path.join(tmpDir, 'a.%(ext)s'), url);
+  console.log(`[audio] start=${start} ${url}`);
+
+  const child = spawn(YT_DLP_BIN, args);
+  let cleanupDone = false;
+  function cleanup() {
+    if (cleanupDone) return;
+    cleanupDone = true;
+    fs.rm(tmpDir, { recursive: true, force: true }, () => {});
+  }
+  child.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[yt-dlp]', m); });
+  child.on('error', (e) => {
+    console.error('[audio] spawn 오류:', e.message);
+    if (!res.headersSent) { res.writeHead(500, cors); res.end(e.message); }
+    cleanup();
+  });
+  child.on('close', (code) => {
+    if (res.headersSent || cleanupDone) return;
+    if (code !== 0 || !fs.existsSync(mp3Path)) { res.writeHead(500, cors); res.end('오디오 추출 실패 (yt-dlp/ffmpeg)'); cleanup(); return; }
+    const stat = fs.statSync(mp3Path);
+    const name = (fn || 'audio') + '.mp3';
+    res.writeHead(200, {
+      ...cors,
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': stat.size,
+      'Content-Disposition': `attachment; filename="audio.mp3"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Access-Control-Expose-Headers': 'Content-Disposition',
+      'Cache-Control': 'no-cache',
+    });
+    console.log(`[audio] 전송 ${name} (${Math.round(stat.size / 1024)} KB)`);
+    const rs = fs.createReadStream(mp3Path);
+    rs.pipe(res);
+    rs.on('close', cleanup);
+    rs.on('error', cleanup);
+  });
+  req.on('close', () => { if (!res.writableEnded) { try { child.kill(); } catch {} cleanup(); } });
+}
+
 // ─── quickstream: 메타데이터 없이 바로 다운로드 (일괄 다운로드용) ──
 // temp 파일 경유 — 코덱 검사 후 HEVC 면 AVC(H.264) 자동 변환
 function handleQuickStream(req, res) {
@@ -599,6 +660,7 @@ const server = http.createServer(async (req, res) => {
   if      (pathname === '/thumb')       handleThumb(req, res);
   else if (pathname === '/stream')      handleStream(req, res);
   else if (pathname === '/quickstream') handleQuickStream(req, res);
+  else if (pathname === '/audio')       handleAudio(req, res);
   else if (pathname === '/health') {
     // 진단용 — yt-dlp 버전, JS 런타임 감지 결과, ffmpeg 유무를 한눈에 확인.
     // YouTube 가 안 될 때 여기부터 본다 (youtubeReady 가 false 면 그게 원인).

@@ -78,6 +78,18 @@
 
 - TikTok 은 영상+음성이 합쳐진(muxed) 포맷만 제공하므로 **ffmpeg 없이 즉시 다운로드**됩니다. 오디오 전용 추출은 지원하지 않습니다(별도 오디오 스트림 없음).
 
+### `/audio` — 소리만 mp3 (다른 앱에서 쓰는 API)
+
+하이쮸 플레이어([kids](https://github.com/stepersjmj-hash/kids))의 "mp3 다운로드" 버튼이 NAS 의 이 엔드포인트를 부릅니다. 탭 UI 에는 없습니다.
+
+```
+GET /audio?url=<YouTube URL 또는 11자 영상 ID>&start=<초>&fn=<파일명>
+```
+- 소리만 **mp3 128k** 로 변환해 `attachment` 로 응답 (유튜브 원본이 130k 안팎이라 그 이상은 의미 없음)
+- `start` 가 있으면 그 지점부터 끝까지만 (`--download-sections`, ffmpeg 필요), 없으면 전체
+- `fn` 은 저장 파일명(확장자 없이). CORS `*`, `Content-Disposition` 노출
+- temp 폴더 경유라 긴 영상은 변환 시간이 걸림. Render 에서는 YouTube 가 안 되므로 NAS 전용
+
 ## YouTube JS 런타임 (필수)
 
 최근 yt-dlp 는 YouTube 의 서명(nsig) 챌린지를 풀기 위해 **외부 JavaScript 런타임**이 필요합니다. 없으면 화질과 무관하게 **모든 YouTube 요청이 즉시 실패**합니다:
