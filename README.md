@@ -90,6 +90,18 @@ GET /audio?url=<YouTube URL 또는 11자 영상 ID>&start=<초>&fn=<파일명>
 - `fn` 은 저장 파일명(확장자 없이). CORS `*`, `Content-Disposition` 노출
 - temp 폴더 경유라 긴 영상은 변환 시간이 걸림. Render 에서는 YouTube 가 안 되므로 NAS 전용
 
+### `/kids/list`·`/kids/thumb` — NAS 영상 폴더 (하이쮸 플레이어 'NAS에서 가져오기')
+
+NAS 의 `web/site/mjimage/kids/` 를 컨테이너 `/kids` 에 읽기 전용으로 붙여(`docker-compose.yml` 의 `volumes`, 경로는 `KIDS_DIR` 로 바꿀 수 있음) 쓴다.
+파일 자체는 Web Station 이 `https://stepersjmj.synology.me/site/mjimage/kids/폴더/파일.mp4` 로 서빙하고(폴더 목록은 403), 이 서버는 목록·썸네일만 준다.
+
+```
+GET /kids/list                → {"folders":[{"name":"겨울왕국","files":[{"name":"Let It Go.mp4","size":…,"mtime":…}]}]}
+GET /kids/thumb?path=겨울왕국/Let It Go.mp4  → 320px JPEG (3초 지점, ffmpeg, /tmp 캐시)
+```
+- 영상·소리 확장자(mp4·m4v·webm·mov·mp3·m4a)만, `.`·`@`(Synology `@eaDir`) 로 시작하는 건 건너뜀. kids 바로 아래 파일은 `name:""` 폴더로
+- 폴더 밖 경로(`../`)는 404. 볼륨이 없거나 못 읽으면 `/kids/list` 가 500 + 원인 메시지
+
 ## YouTube JS 런타임 (필수)
 
 최근 yt-dlp 는 YouTube 의 서명(nsig) 챌린지를 풀기 위해 **외부 JavaScript 런타임**이 필요합니다. 없으면 화질과 무관하게 **모든 YouTube 요청이 즉시 실패**합니다:

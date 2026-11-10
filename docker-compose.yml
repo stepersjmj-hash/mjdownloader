@@ -8,3 +8,7 @@ services:
     restart: unless-stopped
     environment:
       - PORT=3100
+    # 하이쮸 플레이어(kids) 'NAS에서 가져오기': web 공유폴더의 영상 폴더를 읽기 전용으로 붙인다 (/kids/list·/kids/thumb)
+    # 경로가 다르면 DSM File Station 에서 web 공유폴더의 실제 위치(/volumeN/web)를 확인해 고칠 것
+    volumes:
+      - /volume1/web/site/mjimage/kids:/kids:ro

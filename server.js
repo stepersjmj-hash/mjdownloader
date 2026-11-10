@@ -667,6 +667,64 @@ function handleThumb(req, res) {
   }
 }
 
+// ─── 하이쮸 플레이어(kids) — NAS 폴더 영상 목록·썸네일 ─────────────────
+// NAS 의 web/site/mjimage/kids 를 컨테이너에 읽기 전용으로 붙여(docker-compose volumes → /kids) 폴더별 영상 목록을 준다.
+// 파일 자체는 Web Station 이 https://stepersjmj.synology.me/site/mjimage/kids/... 로 서빙(Range 지원) — 여기선 목록과 썸네일만.
+const KIDS_DIR  = process.env.KIDS_DIR || '/kids';
+const KIDS_EXT  = /\.(mp4|m4v|webm|mov|mp3|m4a)$/i;
+const KIDS_SKIP = n => n.startsWith('.') || n.startsWith('@') || n === '#recycle';   // .DS_Store, @eaDir(Synology 썸네일 폴더) 등
+const THUMB_DIR = path.join(os.tmpdir(), 'reelsnap_kids_thumb');
+
+function kidsSafePath(rel) {
+  // 폴더 밖으로 나가는 경로(../) 차단
+  const full = path.resolve(KIDS_DIR, String(rel || '').replace(/^[\/]+/, ''));
+  return full === path.resolve(KIDS_DIR) || full.startsWith(path.resolve(KIDS_DIR) + path.sep) ? full : null;
+}
+
+function handleKidsList(req, res) {
+  const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' }); res.end(JSON.stringify(obj)); };
+  let top;
+  try { top = fs.readdirSync(KIDS_DIR, { withFileTypes: true }); }
+  catch (e) { return json(500, { error: `폴더를 읽을 수 없습니다 (${KIDS_DIR}) — docker-compose 의 volumes 설정·권한 확인: ${e.code || e.message}` }); }
+  const files = dir => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true })
+        .filter(d => d.isFile() && !KIDS_SKIP(d.name) && KIDS_EXT.test(d.name))
+        .map(d => { const st = fs.statSync(path.join(dir, d.name)); return { name: d.name, size: st.size, mtime: Math.floor(st.mtimeMs) }; })
+        .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+    } catch { return []; }
+  };
+  const folders = top.filter(d => d.isDirectory() && !KIDS_SKIP(d.name))
+    .map(d => ({ name: d.name, files: files(path.join(KIDS_DIR, d.name)) }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+  const root = files(KIDS_DIR);
+  if (root.length) folders.unshift({ name: '', files: root });   // kids 바로 아래 파일은 카테고리 없이
+  json(200, { folders });
+}
+
+// 영상 썸네일: 3초 지점 한 장(없으면 첫 장면)을 320px JPEG 로, /tmp 에 캐시 (파일이 바뀌면 mtime 이 달라져 새로 만듦)
+function handleKidsThumb(req, res) {
+  const rel  = parseUrl(req.url).searchParams.get('path') || '';
+  const full = kidsSafePath(rel);
+  if (!full || !KIDS_EXT.test(full) || !fs.existsSync(full)) { res.writeHead(404); res.end('not found'); return; }
+  if (!FFMPEG_PATH) { res.writeHead(501); res.end('ffmpeg 없음'); return; }
+  const st  = fs.statSync(full);
+  const key = require('crypto').createHash('sha1').update(full + ':' + st.mtimeMs).digest('hex');
+  const out = path.join(THUMB_DIR, key + '.jpg');
+  const send = () => {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
+    fs.createReadStream(out).pipe(res);
+  };
+  if (fs.existsSync(out)) return send();
+  fs.mkdirSync(THUMB_DIR, { recursive: true });
+  const grab = (ss, next) => {
+    const p = spawn(FFMPEG_PATH, ['-v', 'error', '-y', '-ss', String(ss), '-i', full, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', out]);
+    p.on('close', code => (code === 0 && fs.existsSync(out) && fs.statSync(out).size > 0) ? send() : next());
+    p.on('error', next);
+  };
+  grab(3, () => grab(0, () => { if (!res.headersSent) { res.writeHead(404); res.end('no frame'); } }));   // 음악 파일 등 화면이 없으면 404 → 페이지가 기본 그림
+}
+
 // ─── HTTP 서버 ────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -681,6 +739,8 @@ const server = http.createServer(async (req, res) => {
   else if (pathname === '/stream')      handleStream(req, res);
   else if (pathname === '/quickstream') handleQuickStream(req, res);
   else if (pathname === '/audio')       handleAudio(req, res);
+  else if (pathname === '/kids/list')   handleKidsList(req, res);
+  else if (pathname === '/kids/thumb')  handleKidsThumb(req, res);
   else if (pathname === '/health') {
     // 진단용 — yt-dlp 버전, JS 런타임 감지 결과, ffmpeg 유무를 한눈에 확인.
     // YouTube 가 안 될 때 여기부터 본다 (youtubeReady 가 false 면 그게 원인).
