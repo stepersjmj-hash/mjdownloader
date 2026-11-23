@@ -102,6 +102,20 @@ GET /kids/thumb?path=겨울왕국/Let It Go.mp4  → 320px JPEG (3초 지점, ff
 - 영상·소리 확장자(mp4·m4v·webm·mov·mp3·m4a)만, `.`·`@`(Synology `@eaDir`) 로 시작하는 건 건너뜀. kids 바로 아래 파일은 `name:""` 폴더로
 - 폴더 밖 경로(`../`)는 404. 볼륨이 없거나 못 읽으면 `/kids/list` 가 500 + 원인 메시지
 
+### `/kids/remote/*` — 하이쮸 'TV로 보내기' 중계 (리모컨식 캐스트)
+
+폰·PC 페이지(remote) 가 TV 앱 페이지(tv) 에 "이 영상 틀어 / 재생·정지 / 이전·다음 / 이동" 을 보내고, TV 는 지금 상태를 돌려준다.
+채널 = 구글 계정 — 요청마다 `Authorization: Bearer <구글 액세스 토큰>` 을 `oauth2.googleapis.com/tokeninfo` 로 확인해 `sub` 로 묶는다(토큰 만료까지 메모리 캐시). 저장은 메모리뿐(재시작하면 비워짐, 메시지는 60초·50개까지).
+
+```
+GET  /kids/remote/poll?role=tv|remote&since=N   긴 폴링(최대 25초) → {seq, msgs:[…], tvOnline, tvState?(remote), tvAge?, remoteOnline?(tv)}
+                                                since=-1 이면 지금 seq 만 바로 돌려줌(지난 명령 재생 방지)
+POST /kids/remote/send  {to:'tv'|'remote', msg}  tv 로: {type:'play',id,t,cat,item} · {type:'toggle'} · {type:'step',dir} · {type:'seek',t} · {type:'hello'}
+                                                remote 로: {type:'state',id,title,cur,dur,playing,rate} (마지막 것만 보관)
+```
+- SSE 대신 긴 폴링 — DSM 리버스 프록시 버퍼링·`proxy_read_timeout` 과 상관없이 동작. `/kids/remote/poll` 은 로그에 안 찍음
+- TV 는 마지막 폴링 40초 안이면 online. 로컬 시험: `KIDS_REMOTE_TEST=1` 이면 `Bearer test:아무거나` 토큰을 그대로 채널로 씀 (**NAS 에선 켜지 말 것**)
+
 ## YouTube JS 런타임 (필수)
 
 최근 yt-dlp 는 YouTube 의 서명(nsig) 챌린지를 풀기 위해 **외부 JavaScript 런타임**이 필요합니다. 없으면 화질과 무관하게 **모든 YouTube 요청이 즉시 실패**합니다:

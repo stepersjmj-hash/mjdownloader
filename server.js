@@ -725,17 +725,109 @@ function handleKidsThumb(req, res) {
   grab(3, () => grab(0, () => { if (!res.headersSent) { res.writeHead(404); res.end('no frame'); } }));   // 음악 파일 등 화면이 없으면 404 → 페이지가 기본 그림
 }
 
+// ─── 하이쮸 리모컨 중계 (/kids/remote/*) ─────────────────────
+// 폰·PC 페이지(remote) → TV 앱 페이지(tv) 로 "이 영상 틀어", 재생/정지·이전/다음 같은 명령을 넘기고, TV 는 지금 상태를 되돌려 보낸다.
+// 채널 = 구글 계정 — 두 쪽이 같은 구글 계정으로 로그인해 있으면 따로 짝짓기 없이 연결된다.
+// 인증은 페이지가 이미 가진 구글 액세스 토큰(Authorization: Bearer)을 tokeninfo 로 확인 (sub 를 채널 키로, 토큰 만료까지 캐시).
+// 전송은 긴 폴링(최대 25초 대기) — DSM 리버스 프록시가 SSE 를 버퍼링해도 상관없고, 연결이 끊겨도 다음 폴링으로 이어진다.
+const REMOTE_WAIT = 25000, REMOTE_KEEP = 60000, TV_ALIVE = 40000;
+const remoteTokens = new Map();   // 토큰 → { sub, exp }
+const remoteChans  = new Map();   // sub → { seq, msgs:[{seq,to,msg,t}], waiters:Set, tvSeen, tvState, used }
+async function remoteAuth(req) {
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '');
+  if (!m) return null;
+  const tok = m[1], hit = remoteTokens.get(tok);
+  if (process.env.KIDS_REMOTE_TEST === '1' && tok.startsWith('test:')) return tok;   // 로컬 시험용 (NAS 에선 켜지 말 것)
+  if (hit && hit.exp > Date.now()) return hit.sub;
+  try {
+    const r = await fetch('https://oauth2.googleapis.com/tokeninfo?access_token=' + encodeURIComponent(tok));
+    if (!r.ok) return null;
+    const j = await r.json();
+    const sub = j.sub || j.email;
+    if (!sub) return null;
+    if (remoteTokens.size > 2000) remoteTokens.clear();
+    remoteTokens.set(tok, { sub, exp: Date.now() + Math.min(Number(j.expires_in || 600), 3600) * 1000 });
+    return sub;
+  } catch { return null; }
+}
+function remoteChan(sub) {
+  let c = remoteChans.get(sub);
+  if (!c) {
+    if (remoteChans.size > 500) {   // 오래 안 쓴 채널부터 정리
+      for (const [k, v] of remoteChans) if (!v.waiters.size && Date.now() - v.used > 3600000) remoteChans.delete(k);
+    }
+    c = { seq: 0, msgs: [], waiters: new Set(), tvSeen: 0, remoteSeen: 0, tvState: null, used: Date.now() };
+    remoteChans.set(sub, c);
+  }
+  c.used = Date.now();
+  return c;
+}
+function remoteReply(c, role, since, res) {
+  const now = Date.now();
+  const msgs = since < 0 ? [] : c.msgs.filter(x => x.seq > since && x.to === role).map(x => x.msg);
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ seq: c.seq, msgs, tvOnline: now - c.tvSeen < TV_ALIVE, tvState: role === 'remote' ? c.tvState : undefined, tvAge: role === 'remote' && c.tvState ? now - c.tvState.at : undefined, remoteOnline: role === 'tv' ? now - c.remoteSeen < TV_ALIVE : undefined }));
+}
+function remoteWake(c) {
+  for (const w of [...c.waiters]) {
+    if (c.msgs.some(x => x.seq > w.since && x.to === w.role)) { c.waiters.delete(w); clearTimeout(w.timer); remoteReply(c, w.role, w.since, w.res); }
+  }
+}
+async function handleRemote(req, res, pathname) {
+  const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+  const sub = await remoteAuth(req);
+  if (!sub) return json(401, { error: '구글 로그인이 필요합니다' });
+  const c = remoteChan(sub);
+  const q = parseUrl(req.url).searchParams;
+
+  if (pathname === '/kids/remote/poll') {
+    const role = q.get('role') === 'tv' ? 'tv' : 'remote';
+    const since = Number(q.get('since') ?? -1);
+    const wasOnline = Date.now() - c.tvSeen < TV_ALIVE;
+    if (role === 'tv') c.tvSeen = Date.now(); else c.remoteSeen = Date.now();
+    if (role === 'tv' && !wasOnline) { for (const w of [...c.waiters]) if (w.role === 'remote') { c.waiters.delete(w); clearTimeout(w.timer); remoteReply(c, w.role, w.since, w.res); } }   // TV 가 켜졌다고 리모컨들에 바로 알림
+    if (since < 0 || c.msgs.some(x => x.seq > since && x.to === role)) return remoteReply(c, role, since, res);
+    const w = { role, since, res, timer: setTimeout(() => { c.waiters.delete(w); remoteReply(c, role, since, res); }, REMOTE_WAIT) };
+    c.waiters.add(w);
+    req.on('close', () => { if (c.waiters.delete(w)) clearTimeout(w.timer); });
+    return;
+  }
+  if (pathname === '/kids/remote/send' && req.method === 'POST') {
+    let body = '';
+    req.on('data', d => { body += d; if (body.length > 20000) req.destroy(); });
+    req.on('end', () => {
+      let j; try { j = JSON.parse(body); } catch { return json(400, { error: 'JSON 아님' }); }
+      const to = j.to === 'tv' ? 'tv' : 'remote', msg = j.msg;
+      if (!msg || typeof msg !== 'object') return json(400, { error: 'msg 없음' });
+      if (to === 'remote' && msg.type === 'state') {
+        // TV 상태는 마지막 것만 둔다 (리모컨이 늦게 붙어도 바로 받음). 리모컨들의 폴링을 깨워 넘김
+        c.tvState = { ...msg, at: Date.now() }; c.tvSeen = Date.now();
+        for (const w of [...c.waiters]) if (w.role === 'remote') { c.waiters.delete(w); clearTimeout(w.timer); remoteReply(c, w.role, w.since, w.res); }
+        return json(200, { ok: true });
+      }
+      const now = Date.now();
+      c.msgs.push({ seq: ++c.seq, to, msg, t: now });
+      c.msgs = c.msgs.filter(x => now - x.t < REMOTE_KEEP).slice(-50);
+      remoteWake(c);
+      json(200, { ok: true, seq: c.seq, tvOnline: now - c.tvSeen < TV_ALIVE });
+    });
+    return;
+  }
+  json(404, { error: 'not found' });
+}
+
 // ─── HTTP 서버 ────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   const { pathname } = parseUrl(req.url);
-  console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${pathname}`);
+  if (pathname !== '/kids/remote/poll') console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${pathname}`);   // 폴링은 25초마다라 로그 생략
 
-  if      (pathname === '/thumb')       handleThumb(req, res);
+  if (pathname.startsWith('/kids/remote/')) handleRemote(req, res, pathname);
+  else if (pathname === '/thumb')       handleThumb(req, res);
   else if (pathname === '/stream')      handleStream(req, res);
   else if (pathname === '/quickstream') handleQuickStream(req, res);
   else if (pathname === '/audio')       handleAudio(req, res);
