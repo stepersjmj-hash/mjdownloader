@@ -551,23 +551,8 @@ function handleAudio(req, res) {
 
   const uniq   = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
   const tmpDir = path.join(os.tmpdir(), `reelsnap_audio_${uniq}`);
-  fs.mkdirSync(tmpDir, { recursive: true });
-  const mp3Path = path.join(tmpDir, 'a.mp3');
-
-  // 1) yt-dlp 로 원본 오디오(m4a)만 받고 2) ffmpeg 로 자르기+mp3 변환.
-  //    yt-dlp 의 --download-sections 는 ffmpeg 가 직접 https 로 받아야 해서 NAS 의 static ffmpeg 에선 실패(start 가 있으면 500) → 쓰지 않는다.
-  //    ffmpeg 가 없으면(FFMPEG_PATH null) yt-dlp -x 로 폴백(이때 start 는 --download-sections).
-  const args = ['--no-warnings', '--no-part', '--no-playlist',
-    '--format', 'bestaudio[ext=m4a]/bestaudio',
-    ...commonYtDlpArgs(url)];
-  if (!FFMPEG_PATH) {
-    args.push('-x', '--audio-format', 'mp3', '--audio-quality', '128K');
-    if (start > 0) args.push('--download-sections', `*${start}-inf`, '--force-keyframes-at-cuts');
-  }
-  args.push('-o', path.join(tmpDir, 'a.%(ext)s'), url);
   console.log(`[audio] start=${start} ${url}`);
-
-  let proc = spawn(YT_DLP_BIN, args);
+  const job = audioToMp3(url, start, tmpDir);
   let cleanupDone = false;
   function cleanup() {
     if (cleanupDone) return;
@@ -579,9 +564,8 @@ function handleAudio(req, res) {
     if (!res.headersSent) { res.writeHead(500, cors); res.end(msg); }
     cleanup();
   }
-  function send() {
+  job.done.then((mp3Path) => {
     if (res.headersSent || cleanupDone) return;
-    if (!fs.existsSync(mp3Path)) return fail('mp3 파일이 만들어지지 않았습니다');
     const stat = fs.statSync(mp3Path);
     const name = (fn || 'audio') + '.mp3';
     res.writeHead(200, {
@@ -597,24 +581,53 @@ function handleAudio(req, res) {
     rs.pipe(res);
     rs.on('close', cleanup);
     rs.on('error', cleanup);
+  }, (e) => { if (!cleanupDone) fail(e.message); });
+  req.on('close', () => { if (!res.writableEnded) { job.kill(); cleanup(); } });
+}
+
+// 유튜브 오디오 → tmpDir/a.mp3 (128k, start 초부터). { done: Promise<mp3 경로>, kill() } — /audio 와 스피커 보내기(/kids/cast)가 같이 씀
+function audioToMp3(url, start, tmpDir) {
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const mp3Path = path.join(tmpDir, 'a.mp3');
+  // 1) yt-dlp 로 원본 오디오(m4a)만 받고 2) ffmpeg 로 자르기+mp3 변환.
+  //    yt-dlp 의 --download-sections 는 ffmpeg 가 직접 https 로 받아야 해서 NAS 의 static ffmpeg 에선 실패(start 가 있으면 500) → 쓰지 않는다.
+  //    ffmpeg 가 없으면(FFMPEG_PATH null) yt-dlp -x 로 폴백(이때 start 는 --download-sections).
+  const args = ['--no-warnings', '--no-part', '--no-playlist',
+    '--format', 'bestaudio[ext=m4a]/bestaudio',
+    ...commonYtDlpArgs(url)];
+  if (!FFMPEG_PATH) {
+    args.push('-x', '--audio-format', 'mp3', '--audio-quality', '128K');
+    if (start > 0) args.push('--download-sections', `*${start}-inf`, '--force-keyframes-at-cuts');
   }
-  proc.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[yt-dlp]', m); });
-  proc.on('error', (e) => fail('yt-dlp 실행 오류: ' + e.message));
-  proc.on('close', (code) => {
-    if (res.headersSent || cleanupDone) return;
-    if (code !== 0) return fail('오디오 내려받기 실패 (yt-dlp)');
-    if (!FFMPEG_PATH) return send();
-    const src = fs.readdirSync(tmpDir).find(f => f.startsWith('a.') && f !== 'a.mp3');
-    if (!src) return fail('내려받은 오디오 파일이 없습니다');
+  args.push('-o', path.join(tmpDir, 'a.%(ext)s'), url);
+  let proc = null, killed = false;
+  const done = new Promise((resolve, reject) => {
+    proc = spawn(YT_DLP_BIN, args);
+    proc.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[yt-dlp]', m); });
+    proc.on('error', (e) => reject(new Error('yt-dlp 실행 오류: ' + e.message)));
+    proc.on('close', (code) => {
+      if (killed) return reject(new Error('취소됨'));
+      if (code !== 0) return reject(new Error('오디오 내려받기 실패 (yt-dlp)'));
+      if (!FFMPEG_PATH) return fs.existsSync(mp3Path) ? resolve(mp3Path) : reject(new Error('mp3 파일이 만들어지지 않았습니다'));
+      const src = fs.readdirSync(tmpDir).find(f => f.startsWith('a.') && f !== 'a.mp3');
+      if (!src) return reject(new Error('내려받은 오디오 파일이 없습니다'));
+      ffmpegToMp3(path.join(tmpDir, src), start, mp3Path, (p) => { proc = p; }).then(resolve, reject);
+    });
+  });
+  return { done, kill: () => { killed = true; try { proc && proc.kill(); } catch {} } };
+}
+// 아무 오디오/영상 파일 → mp3 128k (start 초부터 끝까지)
+function ffmpegToMp3(input, start, out, onProc) {
+  return new Promise((resolve, reject) => {
     const fa = ['-y', '-hide_banner', '-loglevel', 'error'];
     if (start > 0) fa.push('-ss', String(start));             // 시작 시각부터 끝까지
-    fa.push('-i', path.join(tmpDir, src), '-vn', '-codec:a', 'libmp3lame', '-b:a', '128k', mp3Path);
-    proc = spawn(FFMPEG_PATH, fa);
-    proc.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[ffmpeg]', m); });
-    proc.on('error', (e) => fail('ffmpeg 실행 오류: ' + e.message));
-    proc.on('close', (c2) => { if (c2 !== 0) return fail('mp3 변환 실패 (ffmpeg)'); send(); });
+    fa.push('-i', input, '-vn', '-codec:a', 'libmp3lame', '-b:a', '128k', '-f', 'mp3', out);
+    const p = spawn(FFMPEG_PATH, fa);
+    if (onProc) onProc(p);
+    p.stderr.on('data', d => { const m = d.toString().trim(); if (m) console.log('[ffmpeg]', m); });
+    p.on('error', (e) => reject(new Error('ffmpeg 실행 오류: ' + e.message)));
+    p.on('close', (c2) => { if (c2 !== 0 || !fs.existsSync(out)) return reject(new Error('mp3 변환 실패 (ffmpeg)')); resolve(out); });
   });
-  req.on('close', () => { if (!res.writableEnded) { try { proc.kill(); } catch {} cleanup(); } });
 }
 
 // ─── quickstream: 메타데이터 없이 바로 다운로드 (일괄 다운로드용) ──
@@ -734,11 +747,16 @@ const REMOTE_WAIT = 25000, REMOTE_KEEP = 60000, TV_ALIVE = 40000;
 const remoteTokens = new Map();   // 토큰 → { sub, exp }
 const remoteChans  = new Map();   // sub → { seq, msgs:[{seq,to,msg,t}], waiters:Set, tvSeen, tvState, used }
 async function remoteAuth(req) {
+  const who = await authInfo(req);
+  return who ? who.sub : null;
+}
+// { sub, email, test? } — 스피커 보내기(/kids/cast)는 email 로 허용 목록(KIDS_CAST_ALLOW)을 봄
+async function authInfo(req) {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '');
   if (!m) return null;
   const tok = m[1], hit = remoteTokens.get(tok);
-  if (process.env.KIDS_REMOTE_TEST === '1' && tok.startsWith('test:')) return tok;   // 로컬 시험용 (NAS 에선 켜지 말 것)
-  if (hit && hit.exp > Date.now()) return hit.sub;
+  if (process.env.KIDS_REMOTE_TEST === '1' && tok.startsWith('test:')) return { sub: tok, email: '', test: true };   // 로컬 시험용 (NAS 에선 켜지 말 것)
+  if (hit && hit.exp > Date.now()) return hit;
   try {
     const r = await fetch('https://oauth2.googleapis.com/tokeninfo?access_token=' + encodeURIComponent(tok));
     if (!r.ok) return null;
@@ -746,8 +764,9 @@ async function remoteAuth(req) {
     const sub = j.sub || j.email;
     if (!sub) return null;
     if (remoteTokens.size > 2000) remoteTokens.clear();
-    remoteTokens.set(tok, { sub, exp: Date.now() + Math.min(Number(j.expires_in || 600), 3600) * 1000 });
-    return sub;
+    const who = { sub, email: j.email || '', exp: Date.now() + Math.min(Number(j.expires_in || 600), 3600) * 1000 };
+    remoteTokens.set(tok, who);
+    return who;
   } catch { return null; }
 }
 function remoteChan(sub) {
@@ -816,17 +835,57 @@ async function handleRemote(req, res, pathname) {
   json(404, { error: 'not found' });
 }
 
+// ─── 하이쮸 스피커 보내기 (/kids/cast/*, kids-cast.js) ─────────────
+// 유튜브·NAS 영상을 mp3 로 만들어 /tmp/reelsnap_cast 에 캐시(최근 60개) → 스피커가 /kids/cast/media?k=키 로 받아 감
+const CAST_DIR = path.join(os.tmpdir(), 'reelsnap_cast');
+const castJobs = new Map();
+const castKey = (id, start) => require('crypto').createHash('sha1').update(`${id}@${start}`).digest('hex').slice(0, 24);
+function castMp3Path(key) { return /^[0-9a-f]{24}$/.test(key) ? path.join(CAST_DIR, key + '.mp3') : null; }
+function castMp3(id, start) {
+  const key = castKey(id, start), out = castMp3Path(key);
+  if (fs.existsSync(out)) { const t = new Date(); fs.utimes(out, t, t, () => {}); return Promise.resolve({ key, file: out }); }
+  if (castJobs.has(key)) return castJobs.get(key);
+  const job = (async () => {
+    fs.mkdirSync(CAST_DIR, { recursive: true });
+    const tmpDir = path.join(os.tmpdir(), `reelsnap_cast_${key}_${Date.now().toString(36)}`);
+    try {
+      let mp3;
+      if (id.startsWith('nas:')) {
+        const full = kidsSafePath(id.slice(4));
+        if (!full || !fs.existsSync(full)) throw new Error('NAS 파일이 없어요');
+        if (!FFMPEG_PATH) throw new Error('ffmpeg 없음');
+        fs.mkdirSync(tmpDir, { recursive: true });
+        mp3 = await ffmpegToMp3(full, start, path.join(tmpDir, 'a.mp3'));
+      } else {
+        mp3 = await audioToMp3('https://www.youtube.com/watch?v=' + id, start, tmpDir).done;
+      }
+      fs.copyFileSync(mp3, out + '.part'); fs.renameSync(out + '.part', out);
+      console.log(`[cast] mp3 준비 ${id} (${Math.round(fs.statSync(out).size / 1024)} KB)`);
+      // 오래된 캐시 정리
+      const files = fs.readdirSync(CAST_DIR).filter(f => f.endsWith('.mp3')).map(f => ({ f, t: fs.statSync(path.join(CAST_DIR, f)).mtimeMs })).sort((a, b) => b.t - a.t);
+      for (const x of files.slice(60)) fs.rm(path.join(CAST_DIR, x.f), { force: true }, () => {});
+      return { key, file: out };
+    } finally {
+      fs.rm(tmpDir, { recursive: true, force: true }, () => {});
+    }
+  })().finally(() => castJobs.delete(key));
+  castJobs.set(key, job);
+  return job;
+}
+const handleCast = require('./kids-cast')({ port: PORT, makeMp3: castMp3, mp3Path: castMp3Path, authEmail: authInfo });
+
 // ─── HTTP 서버 ────────────────────────────────────────────
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   const { pathname } = parseUrl(req.url);
-  if (pathname !== '/kids/remote/poll') console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${pathname}`);   // 폴링은 25초마다라 로그 생략
+  if (pathname !== '/kids/remote/poll' && pathname !== '/kids/cast/state' && pathname !== '/kids/cast/media') console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${pathname}`);   // 폴링은 25초마다라 로그 생략
 
   if (pathname.startsWith('/kids/remote/')) handleRemote(req, res, pathname);
+  else if (pathname.startsWith('/kids/cast/')) handleCast(req, res, pathname);
   else if (pathname === '/thumb')       handleThumb(req, res);
   else if (pathname === '/stream')      handleStream(req, res);
   else if (pathname === '/quickstream') handleQuickStream(req, res);

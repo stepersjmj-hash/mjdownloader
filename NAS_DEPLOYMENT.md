@@ -282,6 +282,9 @@ LTE/5G 등 집 외부 망에서 접속해서 Reelsnap 페이지가 뜨고 다운
 > `docker-compose.yml` 이 바뀐 경우(예: 하이쮸 `kids` 폴더 볼륨 `/volume1/web/site/mjimage/kids:/kids:ro`)는 빌드 전에
 > 프로젝트 설정의 YAML 이 새 내용인지 확인. web 공유폴더가 `/volume1` 이 아니면 경로를 고친다.
 > 컨테이너 사용자(`reelsnap`)가 그 폴더를 읽을 수 있어야 함 — `/kids/list` 가 `EACCES` 를 주면 DSM 에서 web 공유폴더(또는 kids 폴더)에 Everyone 읽기 권한.
+>
+> 하이쮸 '스피커로 듣기'(`kids-cast.js`)를 쓰려면 `/docker/reelsnap/kids-cast-allow.txt` 에 허용할 구글 메일을 한 줄씩 넣고 빌드
+> (git 에는 없는 파일 — 이미지에 함께 복사됨). `server.js` 와 함께 `kids-cast.js` 도 복사할 것.
 
 ### yt-dlp / ffmpeg 버전 업데이트
 

@@ -1,0 +1,403 @@
+/**
+ * 하이쮸 플레이어 — 스피커(구글 홈·네스트·스피커 그룹 '멀티룸')로 소리 보내기 (/kids/cast/*)
+ *
+ * 의존성 없이 직접 구현 (Reelsnap 은 npm 패키지를 안 씀 — Docker 빌드에 네트워크 불필요):
+ *  - 기기 찾기: mDNS(_googlecast._tcp.local) 질의를 각 IPv4 인터페이스에서 임시 포트로 보냄 → 기기가 그 포트로 바로 답함(legacy unicast).
+ *    docker-compose 가 network_mode: host 라 NAS 랜에서 그대로 보임. 스피커 그룹도 기기 하나처럼 나옴(md = 'Google Cast Group', 포트가 8009 가 아님).
+ *  - 조종: Cast v2 = TLS(인증서 검사 안 함) + [4바이트 길이 + protobuf CastMessage]. Default Media Receiver(CC1AD845)를 띄우고 mp3 주소를 LOAD.
+ *  - 소리: 서버가 유튜브(yt-dlp)·NAS 파일(ffmpeg)을 mp3 로 만들어 캐시해 두고, 스피커는 랜 주소 http://<NAS 랜 IP>:<PORT>/kids/cast/media?k=… 로 받아 감
+ *    (스피커는 구글 DNS 를 써서 DDNS 주소면 공유기 헤어핀이 필요 — 랜 IP 가 더 확실). CAST_MEDIA_BASE 로 바꿀 수 있음.
+ *  - 재생 목록(queue)은 서버가 들고 있다가 한 곡이 끝나면(IDLE/FINISHED) 다음 곡을 LOAD. 다음 곡 mp3 는 미리 만들어 둠.
+ * 권한: 구글 로그인 토큰의 메일이 KIDS_CAST_ALLOW(쉼표 구분) 또는 kids-cast-allow.txt 에 있어야 함 — 공개 서버라 아무 구글 계정이나 집 스피커를 울리면 안 됨.
+ */
+const dgram = require('dgram');
+const tls = require('tls');
+const os = require('os');
+const fs = require('fs');
+const { EventEmitter } = require('events');
+
+const NS = {
+  conn: 'urn:x-cast:com.google.cast.tp.connection',
+  beat: 'urn:x-cast:com.google.cast.tp.heartbeat',
+  recv: 'urn:x-cast:com.google.cast.receiver',
+  media: 'urn:x-cast:com.google.cast.media',
+};
+const APP_ID = 'CC1AD845';   // Default Media Receiver
+
+// ─── mDNS ────────────────────────────────────────────────
+function dnsName(name) {
+  const parts = name.split('.').filter(Boolean).map(p => { const b = Buffer.from(p); return Buffer.concat([Buffer.from([b.length]), b]); });
+  return Buffer.concat([...parts, Buffer.from([0])]);
+}
+function dnsQuery(name, type) {
+  const h = Buffer.alloc(12); h.writeUInt16BE(1, 4);   // id 0, flags 0, qdcount 1
+  const q = Buffer.alloc(4); q.writeUInt16BE(type, 0); q.writeUInt16BE(1, 2);
+  return Buffer.concat([h, dnsName(name), q]);
+}
+function readName(buf, off) {
+  const labels = []; let jumped = false, end = off, guard = 0;
+  while (off < buf.length && guard++ < 64) {
+    const len = buf[off];
+    if (len === 0) { off++; break; }
+    if ((len & 0xc0) === 0xc0) { if (!jumped) end = off + 2; jumped = true; off = ((len & 0x3f) << 8) | buf[off + 1]; continue; }
+    labels.push(buf.toString('utf8', off + 1, off + 1 + len)); off += 1 + len;
+  }
+  return { name: labels.join('.'), end: jumped ? end : off };
+}
+function parseDns(buf) {
+  const out = [];
+  if (buf.length < 12) return out;
+  const qd = buf.readUInt16BE(4), n = buf.readUInt16BE(6) + buf.readUInt16BE(8) + buf.readUInt16BE(10);
+  let off = 12;
+  for (let i = 0; i < qd; i++) off = readName(buf, off).end + 4;
+  for (let i = 0; i < n && off < buf.length; i++) {
+    const nm = readName(buf, off); off = nm.end;
+    const type = buf.readUInt16BE(off), len = buf.readUInt16BE(off + 8), rd = off + 10;
+    const r = { name: nm.name, type };
+    if (type === 12) r.ptr = readName(buf, rd).name;
+    else if (type === 33) r.srv = { port: buf.readUInt16BE(rd + 4), target: readName(buf, rd + 6).name };
+    else if (type === 1 && len === 4) r.a = [...buf.slice(rd, rd + 4)].join('.');
+    else if (type === 16) {
+      r.txt = {}; let p = rd;
+      while (p < rd + len) { const l = buf[p]; const s = buf.toString('utf8', p + 1, p + 1 + l); const k = s.indexOf('='); if (k > 0) r.txt[s.slice(0, k)] = s.slice(k + 1); p += 1 + l; }
+    }
+    out.push(r); off = rd + len;
+  }
+  return out;
+}
+function lanAddrs() {
+  const out = [];
+  for (const list of Object.values(os.networkInterfaces())) for (const a of list || []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
+  return out;
+}
+// 약 2.5초 동안 묻고 모은 기기 목록
+function discover(ms = 2500) {
+  return new Promise(resolve => {
+    const recs = [], socks = [];
+    const ask = (name, type) => { const q = dnsQuery(name, type); for (const s of socks) s.send(q, 5353, '224.0.0.251', () => {}); };
+    for (const addr of lanAddrs()) {
+      try {
+        const s = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+        s.on('error', () => {});
+        s.on('message', m => { try { recs.push(...parseDns(m)); } catch {} });
+        s.bind(0, addr, () => { try { s.setMulticastInterface(addr); } catch {} s.send(dnsQuery('_googlecast._tcp.local', 12), 5353, '224.0.0.251', () => {}); });
+        socks.push(s);
+      } catch {}
+    }
+    // 중간에 한 번 더: PTR 은 왔는데 SRV/TXT/A 가 빠진 기기는 따로 물음
+    setTimeout(() => {
+      ask('_googlecast._tcp.local', 12);
+      const ptrs = recs.filter(r => r.ptr && r.name === '_googlecast._tcp.local').map(r => r.ptr);
+      for (const p of new Set(ptrs)) {
+        if (!recs.some(r => r.name === p && r.srv)) ask(p, 33);
+        if (!recs.some(r => r.name === p && r.txt)) ask(p, 16);
+        const srv = recs.find(r => r.name === p && r.srv);
+        if (srv && !recs.some(r => r.name === srv.srv.target && r.a)) ask(srv.srv.target, 1);
+      }
+    }, ms * 0.5);
+    setTimeout(() => {
+      socks.forEach(s => { try { s.close(); } catch {} });
+      const devs = new Map();
+      const ptrs = new Set(recs.filter(r => r.ptr && r.name === '_googlecast._tcp.local').map(r => r.ptr));
+      for (const inst of ptrs) {
+        const srv = recs.find(r => r.name === inst && r.srv), txt = (recs.find(r => r.name === inst && r.txt) || {}).txt || {};
+        const a = srv && recs.find(r => r.name === srv.srv.target && r.a);
+        if (!srv || !a) continue;
+        const id = txt.id || inst;
+        devs.set(id, { id, name: txt.fn || inst.split('._googlecast')[0], model: txt.md || '', host: a.a, port: srv.srv.port, group: txt.md === 'Google Cast Group' });
+      }
+      resolve([...devs.values()].sort((x, y) => (y.group - x.group) || x.name.localeCompare(y.name, 'ko')));
+    }, ms);
+  });
+}
+
+// ─── Cast v2 연결 ────────────────────────────────────────
+function varint(n) { const b = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; b.push(x); } while (n); return Buffer.from(b); }
+function pbStr(field, s) { const b = Buffer.from(s, 'utf8'); return Buffer.concat([Buffer.from([(field << 3) | 2]), varint(b.length), b]); }
+function encodeMsg(src, dst, ns, payload) {
+  const body = Buffer.concat([Buffer.from([0x08, 0x00]), pbStr(2, src), pbStr(3, dst), pbStr(4, ns), Buffer.from([0x28, 0x00]), pbStr(6, payload)]);
+  const len = Buffer.alloc(4); len.writeUInt32BE(body.length);
+  return Buffer.concat([len, body]);
+}
+function decodeMsg(buf) {
+  const m = {}; let off = 0;
+  const rv = () => { let r = 0, s = 0, b; do { b = buf[off++]; r += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return r; };
+  while (off < buf.length) {
+    const key = rv(), f = key >> 3, w = key & 7;
+    if (w === 0) rv();
+    else if (w === 2) { const l = rv(); const v = buf.slice(off, off + l); off += l; if (f === 2) m.src = v.toString(); else if (f === 3) m.dst = v.toString(); else if (f === 4) m.ns = v.toString(); else if (f === 6) m.payload = v.toString(); }
+    else if (w === 5) off += 4; else if (w === 1) off += 8; else break;
+  }
+  return m;
+}
+class CastConn extends EventEmitter {
+  constructor(host, port) { super(); this.host = host; this.port = port; this.reqId = 1; this.pending = new Map(); this.buf = Buffer.alloc(0); this.closed = false; }
+  open() {
+    return new Promise((resolve, reject) => {
+      const s = tls.connect({ host: this.host, port: this.port, rejectUnauthorized: false, timeout: 10000 }, () => {
+        this.sock = s; this.localAddress = s.localAddress;
+        this.send(NS.conn, { type: 'CONNECT' });
+        this.beat = setInterval(() => this.send(NS.beat, { type: 'PING' }), 5000);
+        resolve(this);
+      });
+      s.on('data', d => this.onData(d));
+      s.on('timeout', () => s.destroy(new Error('timeout')));
+      s.on('error', e => { if (!this.sock) reject(e); this.close(); });
+      s.on('close', () => this.close());
+    });
+  }
+  close() {
+    if (this.closed) return; this.closed = true;
+    clearInterval(this.beat); try { this.sock && this.sock.destroy(); } catch {}
+    for (const p of this.pending.values()) { clearTimeout(p.t); p.reject(new Error('연결 끊김')); }
+    this.pending.clear(); this.emit('close');
+  }
+  send(ns, data, dst = 'receiver-0') { if (!this.closed && this.sock) this.sock.write(encodeMsg('sender-0', dst, ns, JSON.stringify(data))); }
+  request(ns, data, dst = 'receiver-0', ms = 10000) {
+    return new Promise((resolve, reject) => {
+      const requestId = this.reqId++;
+      const t = setTimeout(() => { this.pending.delete(requestId); reject(new Error('응답 없음 (' + data.type + ')')); }, ms);
+      this.pending.set(requestId, { resolve, reject, t });
+      this.send(ns, { ...data, requestId }, dst);
+    });
+  }
+  onData(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    while (this.buf.length >= 4) {
+      const len = this.buf.readUInt32BE(0);
+      if (this.buf.length < 4 + len) break;
+      const m = decodeMsg(this.buf.slice(4, 4 + len)); this.buf = this.buf.slice(4 + len);
+      let j; try { j = JSON.parse(m.payload || '{}'); } catch { continue; }
+      if (m.ns === NS.beat) { if (j.type === 'PING') this.send(NS.beat, { type: 'PONG' }, m.src); continue; }
+      if (m.ns === NS.conn && j.type === 'CLOSE') { this.emit('appclose', m.src); continue; }
+      const p = j.requestId && this.pending.get(j.requestId);
+      if (p) { this.pending.delete(j.requestId); clearTimeout(p.t); p.resolve(j); }
+      this.emit('message', m.ns, j, m.src);
+    }
+  }
+}
+
+// ─── 모듈 ────────────────────────────────────────────────
+module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = console.log }) {
+  // 허용 목록: 환경변수 KIDS_CAST_ALLOW 또는 이 폴더의 kids-cast-allow.txt (메일·sub, 쉼표·줄바꿈 구분, # 주석). 파일은 git 에 안 올림
+  let allowFile = '';
+  try { allowFile = fs.readFileSync(require('path').join(__dirname, 'kids-cast-allow.txt'), 'utf8').replace(/#.*$/gm, ''); } catch {}
+  const ALLOW = new Set(`${process.env.KIDS_CAST_ALLOW || ''},${allowFile}`.toLowerCase().split(/[,\s]+/).filter(Boolean));
+  log(`[cast] 스피커 보내기 허용 계정 ${ALLOW.size}개`);
+  let devCache = { at: 0, list: [] }, scanning = null;
+  const sessions = new Map();   // 기기 id → 세션
+
+  async function devices(force) {
+    if (!force && Date.now() - devCache.at < 60000 && devCache.list.length) return devCache.list;
+    if (!scanning) scanning = discover().then(list => { if (list.length || !devCache.list.length) devCache = { at: Date.now(), list }; return devCache.list; }).finally(() => { scanning = null; });
+    return scanning;
+  }
+
+  function newSession(dev) {
+    return { dev, conn: null, transportId: null, appSession: null, mediaSessionId: null, queue: [], pos: -1, loop: true, gen: 0,
+      player: 'IDLE', cur: 0, dur: 0, at: Date.now(), rate: 1, volume: null, loading: false, error: '', errs: 0 };
+  }
+  function stateOf(S) {
+    const it = S.queue[S.pos];
+    const playing = S.player === 'PLAYING';
+    const cur = S.cur + (playing ? (Date.now() - S.at) / 1000 * (S.rate || 1) : 0);
+    return { dev: S.dev.id, name: S.dev.name, id: it ? it.id : '', title: it ? it.title || it.id : '', pos: S.pos, len: S.queue.length,
+      player: S.player, playing: playing || S.player === 'BUFFERING' || S.loading, loading: S.loading, cur: S.dur ? Math.min(cur, S.dur) : cur, dur: S.dur,
+      rate: S.rate, volume: S.volume, error: S.error, active: !!(S.conn && S.transportId) };
+  }
+
+  async function connect(S) {
+    if (S.conn && !S.conn.closed) return S.conn;
+    let conn;
+    try { conn = await new CastConn(S.dev.host, S.dev.port).open(); }
+    catch (e) {   // 그룹은 대표 기기가 바뀌면 주소·포트가 바뀜 → 다시 찾아서 한 번 더
+      const fresh = (await devices(true)).find(d => d.id === S.dev.id);
+      if (!fresh) throw new Error('스피커를 찾지 못했어요 (' + S.dev.name + ')');
+      S.dev = fresh;
+      conn = await new CastConn(fresh.host, fresh.port).open().catch(() => { throw new Error('스피커 연결 실패 (' + fresh.name + ')'); });
+    }
+    S.conn = conn; S.transportId = null;
+    conn.on('message', (ns, j) => onMessage(S, ns, j));
+    conn.on('appclose', src => { if (src === S.transportId) { S.transportId = null; S.mediaSessionId = null; S.player = 'IDLE'; } });
+    conn.on('close', () => { if (S.conn === conn) { S.conn = null; S.transportId = null; } });
+    return conn;
+  }
+  function applyReceiver(S, status) {
+    if (!status) return;
+    if (status.volume && typeof status.volume.level === 'number') S.volume = status.volume.muted ? 0 : status.volume.level;
+    const app = (status.applications || []).find(a => a.appId === APP_ID);
+    if (S.transportId && (!app || app.transportId !== S.transportId)) {   // 다른 앱(유튜브 뮤직 등)이 스피커를 가져감
+      S.transportId = null; S.mediaSessionId = null; S.player = 'IDLE'; S.loading = false;
+    }
+  }
+  async function ensureApp(S) {
+    const conn = await connect(S);
+    if (S.transportId) return conn;
+    let st = await conn.request(NS.recv, { type: 'GET_STATUS' });
+    applyReceiver(S, st.status);
+    let app = ((st.status || {}).applications || []).find(a => a.appId === APP_ID);
+    if (!app) {
+      st = await conn.request(NS.recv, { type: 'LAUNCH', appId: APP_ID }, 'receiver-0', 20000);
+      app = ((st.status || {}).applications || []).find(a => a.appId === APP_ID);
+      for (let i = 0; !app && i < 10; i++) {   // LAUNCH 응답에 아직 없으면 잠깐 기다렸다 다시 확인
+        await new Promise(r => setTimeout(r, 700));
+        st = await conn.request(NS.recv, { type: 'GET_STATUS' });
+        app = ((st.status || {}).applications || []).find(a => a.appId === APP_ID);
+      }
+      if (!app) throw new Error('스피커에서 재생기를 못 띄웠어요');
+    }
+    S.transportId = app.transportId; S.appSession = app.sessionId;
+    conn.send(NS.conn, { type: 'CONNECT' }, S.transportId);
+    return conn;
+  }
+  function onMessage(S, ns, j) {
+    if (ns === NS.recv && j.type === 'RECEIVER_STATUS') { applyReceiver(S, j.status); return; }
+    if (ns !== NS.media || j.type !== 'MEDIA_STATUS') return;
+    const m = (j.status || [])[0];
+    if (!m) return;
+    if (m.mediaSessionId) S.mediaSessionId = m.mediaSessionId;
+    if (typeof m.currentTime === 'number') { S.cur = m.currentTime; S.at = Date.now(); }
+    if (m.media && m.media.duration) S.dur = m.media.duration;
+    if (m.playbackRate) S.rate = m.playbackRate;
+    if (m.playerState) {
+      const was = S.player; S.player = m.playerState;
+      if (m.playerState === 'PLAYING') { S.loading = false; S.errs = 0; S.error = ''; preloadNext(S); }
+      if (m.playerState === 'IDLE' && was !== 'IDLE' && !S.loading) {
+        if (m.idleReason === 'FINISHED') advance(S, 1, true);
+        else if (m.idleReason === 'ERROR') { S.error = '이 곡을 스피커가 못 틀었어요'; if (++S.errs < 3) setTimeout(() => advance(S, 1, true), 1000); }
+      }
+    }
+  }
+  function nextPos(S, dir) {
+    if (!S.queue.length) return -1;
+    let p = S.pos + dir;
+    if (p >= S.queue.length) p = S.loop ? 0 : -1;
+    if (p < 0 && dir < 0) p = S.queue.length - 1;
+    return p;
+  }
+  function advance(S, dir, auto) {
+    const p = nextPos(S, dir);
+    if (p < 0) { S.player = 'IDLE'; S.loading = false; if (auto) log('[cast] 목록 끝'); return; }
+    playAt(S, p).catch(e => { S.error = e.message; S.loading = false; log('[cast] 재생 실패', e.message); });
+  }
+  function preloadNext(S) {
+    const p = nextPos(S, 1), it = S.queue[p];
+    if (it) makeMp3(it.id, it.start || 0).catch(() => {});
+  }
+  async function playAt(S, p) {
+    const it = S.queue[p]; if (!it) return;
+    const gen = ++S.gen;
+    S.pos = p; S.loading = true; S.error = ''; S.cur = 0; S.dur = 0; S.at = Date.now(); S.player = 'BUFFERING';
+    log(`[cast] ${S.dev.name} ← ${it.title || it.id}`);
+    const [{ key }, conn] = await Promise.all([makeMp3(it.id, it.start || 0), ensureApp(S)]);
+    if (gen !== S.gen) return;   // 그 사이 다른 곡을 고름
+    const base = process.env.CAST_MEDIA_BASE || `http://${conn.localAddress}:${port}`;
+    const thumb = /^[A-Za-z0-9_-]{11}$/.test(it.id) ? `https://i.ytimg.com/vi/${it.id}/hqdefault.jpg` : undefined;
+    const r = await conn.request(NS.media, {
+      type: 'LOAD', autoplay: true, currentTime: 0, ...(it.rate && it.rate !== 1 ? { playbackRate: it.rate } : {}),
+      media: { contentId: `${base}/kids/cast/media?k=${key}`, contentType: 'audio/mpeg', streamType: 'BUFFERED',
+        metadata: { metadataType: 3, title: it.title || it.id, artist: '하이쮸 플레이어', ...(thumb ? { images: [{ url: thumb }] } : {}) } },
+    }, S.transportId, 30000);
+    if (gen !== S.gen) return;
+    if (r.type === 'LOAD_FAILED' || r.type === 'LOAD_CANCELLED' || r.type === 'INVALID_REQUEST') { S.loading = false; S.player = 'IDLE'; throw new Error('스피커가 소리를 못 받았어요 (' + r.type + ')'); }
+  }
+  async function mediaCmd(S, type, extra = {}) {
+    if (!S.conn || !S.transportId || !S.mediaSessionId) throw new Error('스피커에서 재생 중이 아니에요');
+    return S.conn.request(NS.media, { type, mediaSessionId: S.mediaSessionId, ...extra }, S.transportId);
+  }
+  // 5초마다 상태 확인 (시간 보정, 다른 앱이 가져갔는지)
+  setInterval(() => {
+    for (const S of sessions.values()) {
+      if (!S.conn || S.conn.closed) continue;
+      S.conn.request(NS.recv, { type: 'GET_STATUS' }).then(j => applyReceiver(S, j.status)).catch(() => {});
+      if (S.transportId && S.mediaSessionId) S.conn.request(NS.media, { type: 'GET_STATUS', mediaSessionId: S.mediaSessionId }, S.transportId).then(j => onMessage(S, NS.media, j)).catch(() => {});
+    }
+  }, 5000).unref();
+
+  // ─── HTTP ───
+  const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
+  const body = req => new Promise((resolve, reject) => { let b = ''; req.on('data', d => { b += d; if (b.length > 200000) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { reject(e); } }); });
+
+  // 스피커가 받아 가는 mp3 (인증 없음 — 키는 캐시 파일 이름(해시)이라 추측 불가, 만들어 둔 파일만 줌). Range 지원
+  function serveMedia(req, res, q) {
+    const file = mp3Path(q.get('k') || '');
+    if (!file || !fs.existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
+    const size = fs.statSync(file).size;
+    const h = { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=86400' };
+    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (m) {
+      let s = m[1] === '' ? size - Number(m[2]) : Number(m[1]), e = m[1] !== '' && m[2] !== '' ? Number(m[2]) : size - 1;
+      s = Math.max(0, s); e = Math.min(e, size - 1);
+      if (s > e) { res.writeHead(416, { 'Content-Range': `bytes */${size}` }); res.end(); return; }
+      res.writeHead(206, { ...h, 'Content-Range': `bytes ${s}-${e}/${size}`, 'Content-Length': e - s + 1 });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(file, { start: s, end: e }).pipe(res);
+    } else {
+      res.writeHead(200, { ...h, 'Content-Length': size });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(file).pipe(res);
+    }
+  }
+
+  return async function handle(req, res, pathname) {
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (pathname === '/kids/cast/media') return serveMedia(req, res, q);
+    const who = await authEmail(req);
+    if (!who) return json(res, 401, { error: '구글 로그인이 필요합니다' });
+    const ok = who.test || ALLOW.has(String(who.email || '').toLowerCase()) || ALLOW.has(String(who.sub));
+    if (!ok) return json(res, 403, { error: ALLOW.size ? '이 구글 계정은 스피커를 쓸 수 없어요' : 'NAS 서버에 허용할 구글 메일(kids-cast-allow.txt)이 없어요' });
+    try {
+      if (pathname === '/kids/cast/devices') {
+        const list = await devices(q.get('refresh') === '1');
+        return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })) });
+      }
+      if (pathname === '/kids/cast/state') {
+        const S = sessions.get(q.get('dev') || '');
+        return json(res, 200, S ? stateOf(S) : { active: false });
+      }
+      if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
+      const j = await body(req).catch(() => null);
+      if (!j) return json(res, 400, { error: 'JSON 아님' });
+      let S = sessions.get(j.dev);
+      if (!S) {
+        const dev = (await devices()).find(d => d.id === j.dev) || (await devices(true)).find(d => d.id === j.dev);
+        if (!dev) return json(res, 404, { error: '그 스피커를 찾지 못했어요' });
+        S = newSession(dev); sessions.set(dev.id, S);
+      }
+      if (pathname === '/kids/cast/play') {
+        const items = (Array.isArray(j.items) ? j.items : []).slice(0, 500)
+          .filter(x => x && typeof x.id === 'string' && (/^[A-Za-z0-9_-]{11}$/.test(x.id) || x.id.startsWith('nas:')))
+          .map(x => ({ id: x.id, title: String(x.title || '').slice(0, 200), start: Math.max(0, Math.floor(+x.start || 0)), rate: +x.rate || 1 }));
+        if (!items.length) return json(res, 400, { error: '틀 곡이 없어요' });
+        S.queue = items; S.loop = j.loop !== false;
+        const pos = Math.min(Math.max(0, Math.floor(+j.pos || 0)), items.length - 1);
+        playAt(S, pos).catch(e => { S.error = e.message; S.loading = false; S.player = 'IDLE'; log('[cast] 재생 실패', e.message); });
+        return json(res, 200, stateOf(S));
+      }
+      if (pathname === '/kids/cast/ctl') {
+        const cmd = j.cmd;
+        if (cmd === 'next' || cmd === 'prev') advance(S, cmd === 'next' ? 1 : -1);
+        else if (cmd === 'toggle') {
+          if (S.player === 'PAUSED') await mediaCmd(S, 'PLAY');
+          else if (S.player === 'PLAYING' || S.player === 'BUFFERING') await mediaCmd(S, 'PAUSE');
+          else if (S.pos >= 0) await playAt(S, S.pos);
+        }
+        else if (cmd === 'seek') await mediaCmd(S, 'SEEK', { currentTime: Math.max(0, +j.t || 0) });
+        else if (cmd === 'hello') { await connect(S); const st = await S.conn.request(NS.recv, { type: 'GET_STATUS' }); applyReceiver(S, st.status); }   // 연결만 하고 음량 등 상태 받기
+        else if (cmd === 'volume') { await connect(S); const lv = Math.max(0, Math.min(1, +j.level || 0)); await S.conn.request(NS.recv, { type: 'SET_VOLUME', volume: { level: lv } }); S.volume = lv; }
+        else if (cmd === 'stop') {
+          S.gen++; S.loading = false;
+          if (S.conn && S.appSession && S.transportId) await S.conn.request(NS.recv, { type: 'STOP', sessionId: S.appSession }).catch(() => {});
+          S.transportId = null; S.mediaSessionId = null; S.player = 'IDLE'; S.queue = []; S.pos = -1;
+          if (S.conn) S.conn.close();
+        }
+        else return json(res, 400, { error: '모르는 명령' });
+        return json(res, 200, stateOf(S));
+      }
+      json(res, 404, { error: 'not found' });
+    } catch (e) {
+      json(res, 500, { error: e.message });
+    }
+  };
+};
+module.exports.discover = discover;

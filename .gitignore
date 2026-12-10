@@ -9,3 +9,6 @@ ffmpeg
 # 기타
 node_modules/
 .env
+
+# 하이쮸 스피커 보내기 허용 구글 메일 (개인정보 — NAS 폴더에만 둠)
+kids-cast-allow.txt

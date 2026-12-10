@@ -116,6 +116,22 @@ POST /kids/remote/send  {to:'tv'|'remote', msg}  tv 로: {type:'play',id,t,cat,i
 - SSE 대신 긴 폴링 — DSM 리버스 프록시 버퍼링·`proxy_read_timeout` 과 상관없이 동작. `/kids/remote/poll` 은 로그에 안 찍음
 - TV 는 마지막 폴링 40초 안이면 online. 로컬 시험: `KIDS_REMOTE_TEST=1` 이면 `Bearer test:아무거나` 토큰을 그대로 채널로 씀 (**NAS 에선 켜지 말 것**)
 
+### `/kids/cast/*` — 하이쮸 '스피커로 듣기' (구글 홈·네스트·스피커 그룹)
+
+`kids-cast.js` (의존성 없음). 서버가 집 랜에서 mDNS 로 Cast 기기·스피커 그룹을 찾고, Cast v2(TLS 8009 등) 로 Default Media Receiver 를 띄워
+유튜브·NAS 영상을 mp3 로 바꾼 주소를 넘긴다. 재생 목록은 서버가 들고 한 곡이 끝나면 다음 곡을 넣는다(페이지를 닫아도 계속).
+`network_mode: host` 가 필요(mDNS·스피커 연결). 인증은 `/kids/remote` 와 같은 구글 토큰 + **허용 목록**.
+
+```
+GET  /kids/cast/devices[?refresh=1]   → {devices:[{id,name,model,group}]}  (60초 캐시)
+GET  /kids/cast/state?dev=ID          → {name,id,title,pos,len,player,playing,loading,cur,dur,rate,volume,error,active}
+POST /kids/cast/play  {dev, items:[{id,title,start?,rate?}], pos, loop}   id = 유튜브 11자 또는 nas:폴더/파일
+POST /kids/cast/ctl   {dev, cmd:'toggle'|'next'|'prev'|'seek'(t)|'volume'(level 0~1)|'stop'|'hello'}
+GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 없음, 캐시에 있는 것만, Range 지원)
+```
+- 허용 계정: 이 폴더(NAS 는 `/docker/reelsnap/`)의 `kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403
+- mp3 캐시: `/tmp/reelsnap_cast` 최근 60개. 스피커에 주는 주소는 랜 IP(`http://<NAS 랜 IP>:3100`) — 바꾸려면 `CAST_MEDIA_BASE`. DSM 방화벽을 켰다면 랜에서 3100 허용 필요
+
 ## YouTube JS 런타임 (필수)
 
 최근 yt-dlp 는 YouTube 의 서명(nsig) 챌린지를 풀기 위해 **외부 JavaScript 런타임**이 필요합니다. 없으면 화질과 무관하게 **모든 YouTube 요청이 즉시 실패**합니다:
