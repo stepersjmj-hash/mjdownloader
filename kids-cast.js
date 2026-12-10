@@ -78,9 +78,10 @@ function lanAddrs() {
 let lastScan = null;
 function discover(ms = 2500) {
   return new Promise(resolve => {
-    const recs = [], socks = [], diag = { at: Date.now(), ifaces: lanAddrs(), packets: 0, from: new Set(), errors: [] };
+    const recs = [], socks = [], diag = { at: Date.now(), ifaces: lanAddrs(), sent: 0, packets: 0, from: new Set(), errors: [] };
     const onMsg = (m, rinfo) => { diag.packets++; try { const rs = parseDns(m); if (rs.some(r => r.name.includes('_googlecast'))) diag.from.add(rinfo.address); for (const r of rs) recs.push({ ...r, from: rinfo.address }); } catch {} };
-    const ask = (name, type) => { const q = dnsQuery(name, type); for (const s of socks) if (s.ready) for (const a of s.ifs) { try { s.setMulticastInterface(a); } catch {} s.send(q, 5353, '224.0.0.251', () => {}); } };
+    const sendErr = (a, e) => { const m = `send ${a}: ${e.code || e.message}`; if (!diag.errors.includes(m)) diag.errors.push(m); };
+    const ask = (name, type) => { const q = dnsQuery(name, type); for (const s of socks) if (s.ready) for (const a of s.ifs) { try { s.setMulticastInterface(a); s.send(q, 5353, '224.0.0.251', e => { if (e) sendErr(a, e); else diag.sent++; }); } catch (e) { sendErr(a, e); } } };
     for (const addr of diag.ifaces) {
       try {
         const s = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -209,9 +210,31 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   let devCache = { at: 0, list: [] }, scanning = null;
   const sessions = new Map();   // 기기 id → 세션
 
+  // 수동 목록: mDNS 가 막힌 곳(2026-12-10 NAS: 방화벽 등으로 mDNS 응답 0개)용. 이 폴더의 kids-cast-devices.txt 한 줄에 하나
+  //   IP[:포트] 이름 [그룹]    예) 192.168.22.14 미니스피커 / 192.168.22.9:32103 멀티룸 그룹   (포트 없으면 8009, # 주석)
+  // mDNS 로 찾은 기기와 주소:포트가 같으면 mDNS 쪽을 씀. 스피커 그룹은 대표 기기가 바뀌면 주소·포트가 바뀌므로 그때 고쳐야 함
+  function manualDevices() {
+    let txt = '';
+    try { txt = fs.readFileSync(require('path').join(__dirname, 'kids-cast-devices.txt'), 'utf8'); } catch { return []; }
+    const out = [];
+    for (const line of txt.split(/\r?\n/)) {
+      const m = /^\s*(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?\s+(.+?)\s*$/.exec(line.replace(/#.*$/, ''));
+      if (!m) continue;
+      let name = m[3], group = false;
+      if (/\s(그룹|group)$/i.test(name)) { group = true; name = name.replace(/\s+(그룹|group)$/i, ''); }
+      const port = +(m[2] || 8009);
+      out.push({ id: `m:${m[1]}:${port}`, name, model: group ? 'Google Cast Group' : '(수동 목록)', host: m[1], port, group, manual: true });
+    }
+    return out;
+  }
   async function devices(force) {
     if (!force && Date.now() - devCache.at < 60000 && devCache.list.length) return devCache.list;
-    if (!scanning) scanning = discover().then(list => { if (list.length || !devCache.list.length) devCache = { at: Date.now(), list }; return devCache.list; }).finally(() => { scanning = null; });
+    if (!scanning) scanning = (process.env.KIDS_CAST_NO_MDNS === '1' ? Promise.resolve([]) : discover()).then(found => {   // NO_MDNS = 수동 목록 시험용
+      const seen = new Set(found.map(d => `${d.host}:${d.port}`));
+      const list = [...found, ...manualDevices().filter(d => !seen.has(`${d.host}:${d.port}`))];
+      if (list.length || !devCache.list.length) devCache = { at: Date.now(), list };
+      return devCache.list;
+    }).finally(() => { scanning = null; });
     return scanning;
   }
 
@@ -233,7 +256,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     let conn;
     try { conn = await new CastConn(S.dev.host, S.dev.port).open(); }
     catch (e) {   // 그룹은 대표 기기가 바뀌면 주소·포트가 바뀜 → 다시 찾아서 한 번 더
-      const fresh = (await devices(true)).find(d => d.id === S.dev.id);
+      const fresh = S.dev.manual ? null : (await devices(true)).find(d => d.id === S.dev.id);
       if (!fresh) throw new Error('스피커를 찾지 못했어요 (' + S.dev.name + ')');
       S.dev = fresh;
       conn = await new CastConn(fresh.host, fresh.port).open().catch(() => { throw new Error('스피커 연결 실패 (' + fresh.name + ')'); });
@@ -431,7 +454,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     try {
       if (pathname === '/kids/cast/devices') {
         const list = await devices(q.get('refresh') === '1');
-        return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })), ...(list.length ? {} : { scan: lastScan }) });
+        return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })), ...(list.some(d => !d.manual) ? {} : { scan: lastScan }) });
       }
       if (pathname === '/kids/cast/routine' && req.method === 'GET') {
         const rt = routines[String(who.sub)];

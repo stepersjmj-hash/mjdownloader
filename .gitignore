@@ -13,3 +13,4 @@ node_modules/
 # 하이쮸 스피커 보내기 허용 구글 메일 (개인정보 — NAS 폴더에만 둠)
 kids-cast-allow.txt
 kids-cast-routines.json
+kids-cast-devices.txt
