@@ -132,7 +132,9 @@ GET  /kids/cast/routine → {on,time,days,dev,devName,cat,volume,count,next(ms)}
 GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 없음, 캐시에 있는 것만, Range 지원)
 ```
 - 허용 계정: 이 폴더(NAS 는 `/docker/reelsnap/`)의 `kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403
-- **mDNS 가 막힌 경우(이 NAS, 2026-12-10)**: 컨테이너에서 mDNS 응답이 0개(자기 질의도 못 받음 — DSM 방화벽 등)라 기기를 못 찾음 → 이 폴더(NAS `/docker/reelsnap/`)의 `kids-cast-devices.txt`(git 제외)에
+- **DSM 방화벽 필수 설정(2026-12-10)**: 방화벽이 켜져 있으면 mDNS 응답이 0개 → 스피커 0개. 제어판 → 보안 → 방화벽에 **포트 모두 · 소스 IP 서브넷 192.168.22.0/255.255.255.0 · 허용** 규칙을 거부 규칙보다 위에 둘 것
+  (Bonjour 5353 만 열면 받은 응답 5개(자기 질의)뿐 — 스피커는 질의를 보낸 임시 포트로 답하므로 랜 전체 포트를 열어야 함. 같은 규칙으로 스피커가 :3100 mp3 도 받음)
+- 방화벽을 못 바꾸는 곳의 대체: 이 폴더(NAS `/docker/reelsnap/`)의 `kids-cast-devices.txt`(git 제외)에
   `IP[:포트] 이름 [그룹]` 을 한 줄씩 적으면 그 목록을 씀(mDNS 로 찾은 것과 같은 주소면 mDNS 쪽). 값은 mDNS 가 되는 PC 에서 `node -e "require('./kids-cast').discover().then(console.log)"` 로 확인.
   스피커 IP 는 공유기에서 고정(DHCP 예약) 권장, 그룹은 대표 기기가 바뀌면 주소·포트가 바뀜. 못 찾으면 `/kids/cast/devices` 가 `scan`(인터페이스·보낸 질의·받은 응답·오류) 진단을 줌. 시험: `KIDS_CAST_NO_MDNS=1`
 - 아침 루틴: 서버가 15초마다 페이지의 시간대(tz) 기준으로 확인해 그 분에 하루 한 번 스피커로 재생(음량 지정 시 먼저 맞춤). `kids-cast-routines.json`(이미지 안, git 제외)에 저장 — 다시 빌드하면 지워지지만 페이지가 열릴 때 다시 보냄

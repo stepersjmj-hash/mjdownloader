@@ -285,7 +285,8 @@ LTE/5G 등 집 외부 망에서 접속해서 Reelsnap 페이지가 뜨고 다운
 >
 > 하이쮸 '스피커로 듣기'(`kids-cast.js`)를 쓰려면 `/docker/reelsnap/kids-cast-allow.txt` 에 허용할 구글 메일을 한 줄씩 넣고 빌드
 > (git 에는 없는 파일 — 이미지에 함께 복사됨). `server.js` 와 함께 `kids-cast.js` 도 복사할 것.
-> 이 NAS 는 컨테이너에서 mDNS 가 안 돼서(응답 0개) 스피커 목록을 `kids-cast-devices.txt`(`IP[:포트] 이름 [그룹]`, git 제외)로 준다 — 스피커 IP 가 바뀌면 이 파일을 고치고 다시 빌드.
+> 스피커 찾기(mDNS)는 DSM 방화벽에 **랜 서브넷(192.168.22.0/24) 모든 포트 허용** 규칙이 있어야 됨(2026-12-10 해결 — 없으면 스피커 0개, Bonjour 5353 만으론 부족).
+> 방화벽을 못 바꾸면 대신 `kids-cast-devices.txt`(`IP[:포트] 이름 [그룹]`, git 제외)로 목록을 줄 수 있음 — 이 경우 스피커 IP 가 바뀌면 파일을 고치고 다시 빌드.
 
 ### yt-dlp / ffmpeg 버전 업데이트
 
