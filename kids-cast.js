@@ -70,20 +70,38 @@ function lanAddrs() {
   for (const list of Object.values(os.networkInterfaces())) for (const a of list || []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
   return out;
 }
-// 약 2.5초 동안 묻고 모은 기기 목록
+// 약 2.5초 동안 묻고 모은 기기 목록. 두 가지로 묻고 받음:
+//  1) 각 IPv4 주소의 임시 포트에서 질의 → 기기가 그 포트로 바로 답(legacy unicast)
+//  2) 5353 포트(다른 mDNS 데몬과 같이 씀, reuseAddr)에서 224.0.0.251 에 가입해 질의 → 기기가 멀티캐스트로 답
+//     (NAS 방화벽이 임시 포트로 오는 답을 막는 경우 대비 — 2026-12-10 NAS 에서 기기가 0개로 나와 추가)
+// 답에 A 레코드가 없으면 답을 보낸 주소를 씀. lastScan 에 진단 정보(인터페이스·받은 패킷·보낸 주소·오류)
+let lastScan = null;
 function discover(ms = 2500) {
   return new Promise(resolve => {
-    const recs = [], socks = [];
-    const ask = (name, type) => { const q = dnsQuery(name, type); for (const s of socks) s.send(q, 5353, '224.0.0.251', () => {}); };
-    for (const addr of lanAddrs()) {
+    const recs = [], socks = [], diag = { at: Date.now(), ifaces: lanAddrs(), packets: 0, from: new Set(), errors: [] };
+    const onMsg = (m, rinfo) => { diag.packets++; try { const rs = parseDns(m); if (rs.some(r => r.name.includes('_googlecast'))) diag.from.add(rinfo.address); for (const r of rs) recs.push({ ...r, from: rinfo.address }); } catch {} };
+    const ask = (name, type) => { const q = dnsQuery(name, type); for (const s of socks) if (s.ready) for (const a of s.ifs) { try { s.setMulticastInterface(a); } catch {} s.send(q, 5353, '224.0.0.251', () => {}); } };
+    for (const addr of diag.ifaces) {
       try {
         const s = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-        s.on('error', () => {});
-        s.on('message', m => { try { recs.push(...parseDns(m)); } catch {} });
-        s.bind(0, addr, () => { try { s.setMulticastInterface(addr); } catch {} s.send(dnsQuery('_googlecast._tcp.local', 12), 5353, '224.0.0.251', () => {}); });
+        s.ifs = [addr];
+        s.on('error', e => diag.errors.push(`${addr}: ${e.code || e.message}`));
+        s.on('message', onMsg);
+        s.bind(0, addr, () => { s.ready = true; ask('_googlecast._tcp.local', 12); });
         socks.push(s);
-      } catch {}
+      } catch (e) { diag.errors.push(`${addr}: ${e.code || e.message}`); }
     }
+    try {
+      const m = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      m.ifs = diag.ifaces;
+      m.on('error', e => diag.errors.push(`5353: ${e.code || e.message}`));
+      m.on('message', onMsg);
+      m.bind(5353, () => {
+        for (const a of diag.ifaces) { try { m.addMembership('224.0.0.251', a); } catch (e) { diag.errors.push(`join ${a}: ${e.code || e.message}`); } }
+        m.ready = true; ask('_googlecast._tcp.local', 12);
+      });
+      socks.push(m);
+    } catch (e) { diag.errors.push(`5353: ${e.code || e.message}`); }
     // 중간에 한 번 더: PTR 은 왔는데 SRV/TXT/A 가 빠진 기기는 따로 물음
     setTimeout(() => {
       ask('_googlecast._tcp.local', 12);
@@ -101,12 +119,16 @@ function discover(ms = 2500) {
       const ptrs = new Set(recs.filter(r => r.ptr && r.name === '_googlecast._tcp.local').map(r => r.ptr));
       for (const inst of ptrs) {
         const srv = recs.find(r => r.name === inst && r.srv), txt = (recs.find(r => r.name === inst && r.txt) || {}).txt || {};
-        const a = srv && recs.find(r => r.name === srv.srv.target && r.a);
-        if (!srv || !a) continue;
+        if (!srv) continue;
+        const a = recs.find(r => r.name === srv.srv.target && r.a);
+        const host = a ? a.a : srv.from;   // A 가 없으면 답을 보낸 기기 주소
+        if (!host) continue;
         const id = txt.id || inst;
-        devs.set(id, { id, name: txt.fn || inst.split('._googlecast')[0], model: txt.md || '', host: a.a, port: srv.srv.port, group: txt.md === 'Google Cast Group' });
+        devs.set(id, { id, name: txt.fn || inst.split('._googlecast')[0], model: txt.md || '', host, port: srv.srv.port, group: txt.md === 'Google Cast Group' });
       }
-      resolve([...devs.values()].sort((x, y) => (y.group - x.group) || x.name.localeCompare(y.name, 'ko')));
+      const list = [...devs.values()].sort((x, y) => (y.group - x.group) || x.name.localeCompare(y.name, 'ko'));
+      lastScan = { ...diag, from: [...diag.from], found: list.length };
+      resolve(list);
     }, ms);
   });
 }
@@ -409,7 +431,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     try {
       if (pathname === '/kids/cast/devices') {
         const list = await devices(q.get('refresh') === '1');
-        return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })) });
+        return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })), ...(list.length ? {} : { scan: lastScan }) });
       }
       if (pathname === '/kids/cast/routine' && req.method === 'GET') {
         const rt = routines[String(who.sub)];
@@ -469,3 +491,4 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   };
 };
 module.exports.discover = discover;
+module.exports.lastScan = () => lastScan;
