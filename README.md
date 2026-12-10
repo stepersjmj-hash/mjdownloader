@@ -127,9 +127,12 @@ GET  /kids/cast/devices[?refresh=1]   → {devices:[{id,name,model,group}]}  (60
 GET  /kids/cast/state?dev=ID          → {name,id,title,pos,len,player,playing,loading,cur,dur,rate,volume,error,active}
 POST /kids/cast/play  {dev, items:[{id,title,start?,rate?}], pos, loop}   id = 유튜브 11자 또는 nas:폴더/파일
 POST /kids/cast/ctl   {dev, cmd:'toggle'|'next'|'prev'|'seek'(t)|'volume'(level 0~1)|'stop'|'hello'}
+POST /kids/cast/routine {on,time:'HH:MM',days:[0~6],dev,devName,cat,volume?,tz,items}  아침 루틴(계정별 하나, on:false 면 삭제)
+GET  /kids/cast/routine → {on,time,days,dev,devName,cat,volume,count,next(ms)}
 GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 없음, 캐시에 있는 것만, Range 지원)
 ```
 - 허용 계정: 이 폴더(NAS 는 `/docker/reelsnap/`)의 `kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403
+- 아침 루틴: 서버가 15초마다 페이지의 시간대(tz) 기준으로 확인해 그 분에 하루 한 번 스피커로 재생(음량 지정 시 먼저 맞춤). `kids-cast-routines.json`(이미지 안, git 제외)에 저장 — 다시 빌드하면 지워지지만 페이지가 열릴 때 다시 보냄
 - mp3 캐시: `/tmp/reelsnap_cast` 최근 60개. 스피커에 주는 주소는 랜 IP(`http://<NAS 랜 IP>:3100`) — 바꾸려면 `CAST_MEDIA_BASE`. DSM 방화벽을 켰다면 랜에서 3100 허용 필요
 
 ## YouTube JS 런타임 (필수)

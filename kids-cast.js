@@ -314,6 +314,66 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     }
   }, 5000).unref();
 
+  async function sessionFor(id) {
+    let S = sessions.get(id);
+    if (S) return S;
+    const dev = (await devices()).find(d => d.id === id) || (await devices(true)).find(d => d.id === id);
+    if (!dev) return null;
+    S = newSession(dev); sessions.set(dev.id, S);
+    return S;
+  }
+  function cleanItems(arr) {
+    return (Array.isArray(arr) ? arr : []).slice(0, 500)
+      .filter(x => x && typeof x.id === 'string' && (/^[A-Za-z0-9_-]{11}$/.test(x.id) || x.id.startsWith('nas:')))
+      .map(x => ({ id: x.id, title: String(x.title || '').slice(0, 200), start: Math.max(0, Math.floor(+x.start || 0)), rate: +x.rate || 1 }));
+  }
+
+  // ─── 아침 루틴 (스피커) ───
+  // 페이지가 루틴(시각·요일·스피커)과 그 카테고리 곡 목록을 보내 두면, 서버가 그 시각(페이지의 시간대 tz 기준)에 스피커에서 처음부터 틀어 줌.
+  // 구글 계정(sub)마다 하나. 파일에 저장(이미지 다시 빌드하면 지워지지만 페이지가 열릴 때마다 다시 보냄)
+  const RT_FILE = process.env.CAST_ROUTINE_FILE || require('path').join(__dirname, 'kids-cast-routines.json');
+  let routines = {};
+  try { routines = JSON.parse(fs.readFileSync(RT_FILE, 'utf8')) || {}; } catch {}
+  const saveRoutines = () => fs.writeFile(RT_FILE, JSON.stringify(routines), () => {});
+  function cleanRoutine(j) {
+    if (!/^\d{1,2}:\d{2}$/.test(j.time || '')) return null;
+    let tz = String(j.tz || 'Asia/Seoul');
+    try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch { tz = 'Asia/Seoul'; }
+    const items = cleanItems(j.items);
+    const vol = j.volume == null || j.volume === '' ? null : Math.max(0, Math.min(1, +j.volume));
+    return { on: true, time: j.time.padStart(5, '0'), days: (Array.isArray(j.days) ? j.days : []).map(Number).filter(d => d >= 0 && d <= 6),
+      dev: String(j.dev), devName: String(j.devName || '').slice(0, 60), cat: String(j.cat || '').slice(0, 60), tz, volume: Number.isFinite(vol) ? vol : null, items };
+  }
+  function localNow(tz, at = Date.now()) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short' }).formatToParts(at).map(x => [x.type, x.value]));
+    return { ymd: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}`, dow: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p.weekday) };
+  }
+  const dueNow = (rt, n) => n.hm === rt.time && (!rt.days.length || rt.days.includes(n.dow));
+  function nextFire(rt) {   // 다음 울릴 시각(ms) — 1분씩 8일 안에서 찾음
+    const t0 = Math.ceil(Date.now() / 60000) * 60000;
+    for (let t = t0; t < t0 + 8 * 864e5; t += 60000) if (dueNow(rt, localNow(rt.tz, t))) return t;
+    return 0;
+  }
+  async function fireRoutine(rt) {
+    if (!rt.items.length) { log('[cast] 아침 루틴: 틀 곡이 없음'); return; }
+    const S = await sessionFor(rt.dev);
+    if (!S) { log('[cast] 아침 루틴: 스피커를 못 찾음', rt.devName); return; }
+    log(`[cast] ⏰ 아침 루틴 → ${S.dev.name} (${rt.cat || '전체'}, ${rt.items.length}곡)`);
+    S.queue = rt.items; S.loop = true;
+    if (rt.volume != null) {
+      try { await connect(S); await S.conn.request(NS.recv, { type: 'SET_VOLUME', volume: { level: rt.volume } }); S.volume = rt.volume; } catch (e) { log('[cast] 아침 루틴 음량 실패', e.message); }
+    }
+    await playAt(S, 0);
+  }
+  setInterval(() => {
+    for (const rt of Object.values(routines)) {
+      let n; try { n = localNow(rt.tz); } catch { continue; }
+      if (rt.last === n.ymd || !dueNow(rt, n)) continue;
+      rt.last = n.ymd; saveRoutines();
+      fireRoutine(rt).catch(e => log('[cast] 아침 루틴 실패', e.message));
+    }
+  }, 15000).unref();
+
   // ─── HTTP ───
   const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); };
   const body = req => new Promise((resolve, reject) => { let b = ''; req.on('data', d => { b += d; if (b.length > 200000) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { reject(e); } }); });
@@ -351,6 +411,10 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
         const list = await devices(q.get('refresh') === '1');
         return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })) });
       }
+      if (pathname === '/kids/cast/routine' && req.method === 'GET') {
+        const rt = routines[String(who.sub)];
+        return json(res, 200, rt ? { on: true, time: rt.time, days: rt.days, dev: rt.dev, devName: rt.devName, cat: rt.cat, volume: rt.volume, count: rt.items.length, next: nextFire(rt) } : { on: false });
+      }
       if (pathname === '/kids/cast/state') {
         const S = sessions.get(q.get('dev') || '');
         return json(res, 200, S ? stateOf(S) : { active: false });
@@ -358,16 +422,20 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
       if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
       const j = await body(req).catch(() => null);
       if (!j) return json(res, 400, { error: 'JSON 아님' });
-      let S = sessions.get(j.dev);
-      if (!S) {
-        const dev = (await devices()).find(d => d.id === j.dev) || (await devices(true)).find(d => d.id === j.dev);
-        if (!dev) return json(res, 404, { error: '그 스피커를 찾지 못했어요' });
-        S = newSession(dev); sessions.set(dev.id, S);
+      if (pathname === '/kids/cast/routine') {
+        const sub = String(who.sub);
+        if (!j.on || !j.dev) { delete routines[sub]; saveRoutines(); log('[cast] 아침 루틴 끔'); return json(res, 200, { ok: true, next: 0 }); }
+        const rt = cleanRoutine(j);
+        if (!rt) return json(res, 400, { error: '루틴 형식이 잘못됐어요' });
+        rt.last = (routines[sub] && routines[sub].time === rt.time) ? routines[sub].last : '';   // 같은 시각이면 오늘 이미 튼 기록 유지
+        routines[sub] = rt; saveRoutines();
+        log(`[cast] 아침 루틴 저장: ${rt.time} [${rt.days.join(',') || '매일'}] ${rt.devName} · 곡 ${rt.items.length}개`);
+        return json(res, 200, { ok: true, next: nextFire(rt) });
       }
+      const S = await sessionFor(j.dev);
+      if (!S) return json(res, 404, { error: '그 스피커를 찾지 못했어요' });
       if (pathname === '/kids/cast/play') {
-        const items = (Array.isArray(j.items) ? j.items : []).slice(0, 500)
-          .filter(x => x && typeof x.id === 'string' && (/^[A-Za-z0-9_-]{11}$/.test(x.id) || x.id.startsWith('nas:')))
-          .map(x => ({ id: x.id, title: String(x.title || '').slice(0, 200), start: Math.max(0, Math.floor(+x.start || 0)), rate: +x.rate || 1 }));
+        const items = cleanItems(j.items);
         if (!items.length) return json(res, 400, { error: '틀 곡이 없어요' });
         S.queue = items; S.loop = j.loop !== false;
         const pos = Math.min(Math.max(0, Math.floor(+j.pos || 0)), items.length - 1);
