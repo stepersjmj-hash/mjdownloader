@@ -127,10 +127,11 @@ GET  /kids/cast/devices[?refresh=1]   → {devices:[{id,name,model,group}]}  (60
 GET  /kids/cast/state?dev=ID          → {name,id,title,pos,len,player,playing,loading,cur,dur,rate,volume,error,active}
 POST /kids/cast/play  {dev, items:[{id,title,start?,rate?}], pos, loop}   id = 유튜브 11자 또는 nas:폴더/파일
 POST /kids/cast/ctl   {dev, cmd:'toggle'|'next'|'prev'|'seek'(t)|'volume'(level 0~1)|'stop'|'hello'}
-POST /kids/cast/routine {on,time:'HH:MM',days:[0~6],dev,devName,cat,volume?,tz,items}  아침 루틴(계정별 하나, on:false 면 삭제)
-GET  /kids/cast/routine → {on,time,days,dev,devName,cat,volume,count,next(ms)}
+POST /kids/cast/routine {mode:'save'|'init'|'items', setting:{on,time,days,cat,spk:{id,name,volume}|null}, tz, items}  아침 루틴(집에 하나 — 아래)
+GET  /kids/cast/routine → {setting, at, count, next(ms)}
 GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 없음, 캐시에 있는 것만, Range 지원)
 ```
+- 인증: 허용된 구글 로그인(`Authorization: Bearer`) **또는 PIN**(`X-Kids-Pin` 헤더 = `config/kids-cast-pin.txt` 의 첫 낱말, 4자 이상 — 파일이 없으면 PIN 꺼짐). PIN 은 IP 마다 5번 틀리면 10분, 전체 1시간에 20번 틀리면 1시간 막음. PIN 사용자는 모두 같은 사용자('pin')
 - 허용 계정: NAS `/docker/reelsnap/config/kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403.
   `config/` 는 docker-compose 볼륨(`./config:/app/config:ro`)이라 **고쳐 올리면 빌드 없이 5초 안에 반영**(로그 `[cast] 스피커 보내기 허용 계정 N개 (경로)`). config 에 없으면 예전 자리(이미지 안 `kids-cast-allow.txt`). `kids-cast-devices.txt` 도 같음
 - **DSM 방화벽 필수 설정(2026-12-10)**: 방화벽이 켜져 있으면 mDNS 응답이 0개 → 스피커 0개. 제어판 → 보안 → 방화벽에 **포트 모두 · 소스 IP 서브넷 192.168.22.0/255.255.255.0 · 허용** 규칙을 거부 규칙보다 위에 둘 것
@@ -138,7 +139,8 @@ GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 �
 - 방화벽을 못 바꾸는 곳의 대체: 이 폴더(NAS `/docker/reelsnap/`)의 `kids-cast-devices.txt`(git 제외)에
   `IP[:포트] 이름 [그룹]` 을 한 줄씩 적으면 그 목록을 씀(mDNS 로 찾은 것과 같은 주소면 mDNS 쪽). 값은 mDNS 가 되는 PC 에서 `node -e "require('./kids-cast').discover().then(console.log)"` 로 확인.
   스피커 IP 는 공유기에서 고정(DHCP 예약) 권장, 그룹은 대표 기기가 바뀌면 주소·포트가 바뀜. 못 찾으면 `/kids/cast/devices` 가 `scan`(인터페이스·보낸 질의·받은 응답·오류) 진단을 줌. 시험: `KIDS_CAST_NO_MDNS=1`
-- 아침 루틴: 서버가 15초마다 페이지의 시간대(tz) 기준으로 확인해 그 분에 하루 한 번 스피커로 재생(음량 지정 시 먼저 맞춤). `kids-cast-routines.json`(이미지 안, git 제외)에 저장 — 다시 빌드하면 지워지지만 페이지가 열릴 때 다시 보냄
+- 아침 루틴: **집에 하나**(2026-12-11) — 어느 계정·PIN 으로 저장하든 그 하나를 바꾸고(`save`), 페이지들은 열 때·1분마다 받아서 따라감. `items` = 설정이 같을 때만 곡 목록 갱신(예전 설정을 가진 기기가 덮어쓰지 못함), `init` = 서버에 없을 때만.
+  스피커 루틴이면 서버가 15초마다 페이지의 시간대(tz) 기준으로 확인해 그 분에 하루 한 번 스피커로 재생(음량 지정 시 먼저 맞춤). TV 앱 루틴은 설정만 보관(알람은 TV 앱이). `kids-cast-routines.json`(이미지 안, git 제외)에 저장 — 다시 빌드하면 지워지지만 페이지가 열릴 때 그 기기 것을 처음 값으로 다시 보냄
 - mp3 캐시: `/tmp/reelsnap_cast` 최근 60개. 스피커에 주는 주소는 랜 IP(`http://<NAS 랜 IP>:3100`) — 바꾸려면 `CAST_MEDIA_BASE`. DSM 방화벽을 켰다면 랜에서 3100 허용 필요
 
 ## YouTube JS 런타임 (필수)

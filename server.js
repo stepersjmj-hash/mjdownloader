@@ -878,7 +878,7 @@ const handleCast = require('./kids-cast')({ port: PORT, makeMp3: castMp3, mp3Pat
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Kids-Pin');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   const { pathname } = parseUrl(req.url);

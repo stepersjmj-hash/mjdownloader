@@ -8,7 +8,7 @@
  *  - 소리: 서버가 유튜브(yt-dlp)·NAS 파일(ffmpeg)을 mp3 로 만들어 캐시해 두고, 스피커는 랜 주소 http://<NAS 랜 IP>:<PORT>/kids/cast/media?k=… 로 받아 감
  *    (스피커는 구글 DNS 를 써서 DDNS 주소면 공유기 헤어핀이 필요 — 랜 IP 가 더 확실). CAST_MEDIA_BASE 로 바꿀 수 있음.
  *  - 재생 목록(queue)은 서버가 들고 있다가 한 곡이 끝나면(IDLE/FINISHED) 다음 곡을 LOAD. 다음 곡 mp3 는 미리 만들어 둠.
- * 권한: 구글 로그인 토큰의 메일이 KIDS_CAST_ALLOW(쉼표 구분) 또는 config/kids-cast-allow.txt 에 있어야 함(바꾸면 빌드 없이 바로) — 공개 서버라 아무 구글 계정이나 집 스피커를 울리면 안 됨.
+ * 권한: 구글 로그인 토큰의 메일이 KIDS_CAST_ALLOW(쉼표 구분) 또는 config/kids-cast-allow.txt 에 있거나, X-Kids-Pin 헤더가 config/kids-cast-pin.txt 와 같아야 함(바꾸면 빌드 없이 바로) — 공개 서버라 아무 구글 계정이나 집 스피커를 울리면 안 됨.
  */
 const dgram = require('dgram');
 const tls = require('tls');
@@ -221,6 +221,42 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     return allowCache.set;
   }
   allowSet();
+  // PIN(2026-12-11): 로그인 없이 쓰는 길. config/kids-cast-pin.txt 의 첫 낱말(4자 이상, # 주석). 페이지가 X-Kids-Pin 헤더로 보냄.
+  // 바뀌면 다시 읽음(5초). 틀리면 IP 마다 5번에 10분 잠금 + 전체 1시간에 20번 틀리면 1시간 동안 PIN 끔(로그인은 계속 됨)
+  let pinCache = { at: 0, key: '', pin: '' };
+  function pinNow() {
+    if (Date.now() - pinCache.at < 5000) return pinCache.pin;
+    const f = confPath('kids-cast-pin.txt');
+    let key = 'none', pin = pinCache.pin;
+    try { const st = fs.statSync(f); key = `${st.mtimeMs}:${st.size}`; if (key !== pinCache.key) pin = (fs.readFileSync(f, 'utf8').replace(/#.*$/gm, '').trim().split(/\s+/)[0] || ''); } catch { pin = ''; }
+    if (pin.length < 4) pin = '';
+    if (key !== pinCache.key) log(`[cast] PIN ${pin ? '설정됨' : '없음(로그인만)'}`);
+    pinCache = { at: Date.now(), key, pin };
+    return pin;
+  }
+  pinNow();
+  const pinFails = new Map();      // ip → {n, until}
+  let pinGlobal = { from: 0, n: 0, until: 0 };
+  const clientIp = req => String(req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket.remoteAddress || '');
+  // → 'ok' | 'bad' | 'locked' | 'off'
+  function checkPin(req, given) {
+    const pin = pinNow();
+    if (!pin) return 'off';
+    const now = Date.now(), ip = clientIp(req);
+    if (pinGlobal.until > now) return 'locked';
+    const f = pinFails.get(ip);
+    if (f && f.until > now) return 'locked';
+    const a = Buffer.from(String(given)), b = Buffer.from(pin);
+    if (a.length === b.length && require('crypto').timingSafeEqual(a, b)) { pinFails.delete(ip); return 'ok'; }
+    const g = pinFails.get(ip) || { n: 0, until: 0 };
+    g.n++; if (g.n >= 5) { g.n = 0; g.until = now + 10 * 60e3; }
+    if (pinFails.size > 5000) pinFails.clear();
+    pinFails.set(ip, g);
+    if (now - pinGlobal.from > 3600e3) pinGlobal = { from: now, n: 0, until: 0 };
+    if (++pinGlobal.n >= 20) { pinGlobal.until = now + 3600e3; log('[cast] PIN 이 너무 많이 틀려 1시간 동안 막음'); }
+    log('[cast] PIN 틀림', ip);
+    return g.until > now ? 'locked' : 'bad';
+  }
   let devCache = { at: 0, list: [] }, scanning = null;
   const sessions = new Map();   // 기기 id → 세션
 
@@ -391,9 +427,20 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   // 페이지가 루틴(시각·요일·스피커)과 그 카테고리 곡 목록을 보내 두면, 서버가 그 시각(페이지의 시간대 tz 기준)에 스피커에서 처음부터 틀어 줌.
   // 구글 계정(sub)마다 하나. 파일에 저장(이미지 다시 빌드하면 지워지지만 페이지가 열릴 때마다 다시 보냄)
   const RT_FILE = process.env.CAST_ROUTINE_FILE || require('path').join(__dirname, 'kids-cast-routines.json');
-  let routines = {};
-  try { routines = JSON.parse(fs.readFileSync(RT_FILE, 'utf8')) || {}; } catch {}
-  const saveRoutines = () => fs.writeFile(RT_FILE, JSON.stringify(routines), () => {});
+  // 아침 루틴은 집에 하나(2026-12-11): 누가(어느 계정·PIN·기기) 저장하든 이 하나를 바꾸고, 모든 페이지가 이걸 따라감.
+  // RT = { setting: 페이지의 routine 설정 {on,time,days,cat,spk|null} | null, at: 저장 시각, rt: 스피커로 틀 때 쓰는 값(cleanRoutine + last) | null }
+  let RT = { setting: null, at: 0, rt: null };
+  try {
+    const o = JSON.parse(fs.readFileSync(RT_FILE, 'utf8')) || {};
+    if ('setting' in o) RT = { setting: o.setting || null, at: o.at || 0, rt: o.rt || null };
+    else { const old = Object.values(o).find(r => r && r.time && r.dev); if (old) RT = { setting: { on: true, time: old.time, days: old.days || [], cat: old.cat || '', spk: { id: old.dev, name: old.devName || '', volume: old.volume ?? null } }, at: Date.now(), rt: old }; }   // 예전(계정별) 파일
+  } catch {}
+  const saveRoutines = () => fs.writeFile(RT_FILE, JSON.stringify(RT), () => {});
+  function cleanSetting(s) {
+    if (!s || typeof s !== 'object' || !/^\d{1,2}:\d{2}$/.test(s.time || '')) return null;
+    const sp = s.spk && s.spk.id ? { id: String(s.spk.id).slice(0, 80), name: String(s.spk.name || '').slice(0, 60), volume: s.spk.volume == null || s.spk.volume === '' || !Number.isFinite(+s.spk.volume) ? null : Math.max(0, Math.min(1, +s.spk.volume)) } : null;
+    return { on: !!s.on, time: s.time.padStart(5, '0'), days: (Array.isArray(s.days) ? s.days : []).map(Number).filter(d => d >= 0 && d <= 6).sort(), cat: String(s.cat || '').slice(0, 60), spk: sp };
+  }
   function cleanRoutine(j) {
     if (!/^\d{1,2}:\d{2}$/.test(j.time || '')) return null;
     let tz = String(j.tz || 'Asia/Seoul');
@@ -425,12 +472,12 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     await playAt(S, 0);
   }
   setInterval(() => {
-    for (const rt of Object.values(routines)) {
-      let n; try { n = localNow(rt.tz); } catch { continue; }
-      if (rt.last === n.ymd || !dueNow(rt, n)) continue;
-      rt.last = n.ymd; saveRoutines();
-      fireRoutine(rt).catch(e => log('[cast] 아침 루틴 실패', e.message));
-    }
+    const rt = RT.rt;
+    if (!rt) return;
+    let n; try { n = localNow(rt.tz); } catch { return; }
+    if (rt.last === n.ymd || !dueNow(rt, n)) return;
+    rt.last = n.ymd; saveRoutines();
+    fireRoutine(rt).catch(e => log('[cast] 아침 루틴 실패', e.message));
   }, 15000).unref();
 
   // ─── HTTP ───
@@ -461,19 +508,28 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   return async function handle(req, res, pathname) {
     const q = new URL(req.url, 'http://x').searchParams;
     if (pathname === '/kids/cast/media') return serveMedia(req, res, q);
-    const who = await authEmail(req);
-    if (!who) return json(res, 401, { error: '구글 로그인이 필요합니다' });
+    // 확인: 허용된 구글 로그인이면 그대로, 아니면 PIN(X-Kids-Pin). PIN 사용자는 모두 sub 'pin' 하나(아침 루틴도 하나)
+    let who = await authEmail(req);
     const ALLOW = allowSet();
-    const ok = who.test || ALLOW.has(String(who.email || '').toLowerCase()) || ALLOW.has(String(who.sub));
-    if (!ok) return json(res, 403, { error: ALLOW.size ? '이 구글 계정은 스피커를 쓸 수 없어요' : 'NAS 서버에 허용할 구글 메일(kids-cast-allow.txt)이 없어요' });
+    const allowed = who && (who.test || ALLOW.has(String(who.email || '').toLowerCase()) || ALLOW.has(String(who.sub)));
+    if (!allowed) {
+      const given = req.headers['x-kids-pin'];
+      const pinOn = !!pinNow();
+      if (given) {
+        const r = checkPin(req, given);
+        if (r === 'ok') who = { sub: 'pin', email: '' };
+        else return json(res, 403, { badPin: r !== 'off', pin: pinOn, error: r === 'locked' ? 'PIN 을 여러 번 틀려 잠시 막았어요. 10분 뒤 다시 해 주세요' : r === 'off' ? 'NAS 에 PIN 이 정해져 있지 않아요 — 로그인해 주세요' : 'PIN 이 틀렸어요' });
+      } else if (!who) return json(res, 401, { pin: pinOn, error: pinOn ? '로그인하거나 PIN 을 입력해 주세요' : '구글 로그인이 필요합니다' });
+      else return json(res, 403, { pin: pinOn, error: ALLOW.size ? '이 구글 계정은 스피커를 쓸 수 없어요' + (pinOn ? ' — PIN 으로 쓸 수 있어요' : '') : 'NAS 서버에 허용할 구글 메일(kids-cast-allow.txt)이 없어요' });
+    }
     try {
       if (pathname === '/kids/cast/devices') {
         const list = await devices(q.get('refresh') === '1');
         return json(res, 200, { devices: list.map(d => ({ id: d.id, name: d.name, model: d.model, group: d.group })), ...(list.some(d => !d.manual) ? {} : { scan: lastScan }) });
       }
       if (pathname === '/kids/cast/routine' && req.method === 'GET') {
-        const rt = routines[String(who.sub)];
-        return json(res, 200, rt ? { on: true, time: rt.time, days: rt.days, dev: rt.dev, devName: rt.devName, cat: rt.cat, volume: rt.volume, count: rt.items.length, next: nextFire(rt) } : { on: false });
+        const rt = RT.rt;
+        return json(res, 200, { setting: RT.setting, at: RT.at, count: rt ? rt.items.length : 0, next: rt ? nextFire(rt) : 0 });
       }
       if (pathname === '/kids/cast/state') {
         const S = sessions.get(q.get('dev') || '');
@@ -483,14 +539,19 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
       const j = await body(req).catch(() => null);
       if (!j) return json(res, 400, { error: 'JSON 아님' });
       if (pathname === '/kids/cast/routine') {
-        const sub = String(who.sub);
-        if (!j.on || !j.dev) { delete routines[sub]; saveRoutines(); log('[cast] 아침 루틴 끔'); return json(res, 200, { ok: true, next: 0 }); }
-        const rt = cleanRoutine(j);
-        if (!rt) return json(res, 400, { error: '루틴 형식이 잘못됐어요' });
-        rt.last = (routines[sub] && routines[sub].time === rt.time) ? routines[sub].last : '';   // 같은 시각이면 오늘 이미 튼 기록 유지
-        routines[sub] = rt; saveRoutines();
-        log(`[cast] 아침 루틴 저장: ${rt.time} [${rt.days.join(',') || '매일'}] ${rt.devName} · 곡 ${rt.items.length}개`);
-        return json(res, 200, { ok: true, next: nextFire(rt) });
+        // mode: 'save' = 루틴 창의 저장(무조건 바꿈) / 'init' = 서버에 아직 없을 때만(서버를 다시 빌드해 잊은 경우) / 'items' = 설정이 같을 때 곡 목록만 새로
+        const mode = j.mode, set = cleanSetting(j.setting);
+        if (!set) return json(res, 400, { error: '루틴 형식이 잘못됐어요' });
+        const same = RT.setting && JSON.stringify(RT.setting) === JSON.stringify(set);
+        if ((mode === 'init' && RT.setting) || (mode === 'items' && !same) || !['save', 'init', 'items'].includes(mode)) return json(res, 200, { ok: false, setting: RT.setting, at: RT.at });
+        let rt = null;
+        if (set.on && set.spk) {
+          rt = cleanRoutine({ time: set.time, days: set.days, cat: set.cat, dev: set.spk.id, devName: set.spk.name, volume: set.spk.volume, tz: j.tz, items: j.items });
+          if (rt) rt.last = RT.rt && RT.rt.time === rt.time ? RT.rt.last : '';   // 같은 시각이면 오늘 이미 튼 기록 유지
+        }
+        if (mode !== 'items') { RT.setting = set; RT.at = Date.now(); log(`[cast] 아침 루틴 ${mode === 'init' ? '처음 받음' : '저장'} (${who.sub === 'pin' ? 'PIN' : who.email || who.sub}): ${set.on ? `${set.time} [${set.days.join(',') || '매일'}] ${set.spk ? set.spk.name : 'TV 앱'}` : '꺼짐'}`); }
+        RT.rt = rt; saveRoutines();
+        return json(res, 200, { ok: true, setting: RT.setting, at: RT.at, next: rt ? nextFire(rt) : 0 });
       }
       const S = await sessionFor(j.dev);
       if (!S) return json(res, 404, { error: '그 스피커를 찾지 못했어요' });
