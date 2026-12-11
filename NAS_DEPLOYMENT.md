@@ -283,8 +283,9 @@ LTE/5G 등 집 외부 망에서 접속해서 Reelsnap 페이지가 뜨고 다운
 > 프로젝트 설정의 YAML 이 새 내용인지 확인. web 공유폴더가 `/volume1` 이 아니면 경로를 고친다.
 > 컨테이너 사용자(`reelsnap`)가 그 폴더를 읽을 수 있어야 함 — `/kids/list` 가 `EACCES` 를 주면 DSM 에서 web 공유폴더(또는 kids 폴더)에 Everyone 읽기 권한.
 >
-> 하이쮸 '스피커로 듣기'(`kids-cast.js`)를 쓰려면 `/docker/reelsnap/kids-cast-allow.txt` 에 허용할 구글 메일을 한 줄씩 넣고 빌드
-> (git 에는 없는 파일 — 이미지에 함께 복사됨). `server.js` 와 함께 `kids-cast.js` 도 복사할 것.
+> 하이쮸 '스피커로 듣기'(`kids-cast.js`) 허용 계정은 `/docker/reelsnap/config/kids-cast-allow.txt` 에 구글 메일을 한 줄씩 — **고쳐 올리기만 하면 바로 적용(빌드 불필요)**,
+> config 폴더는 docker-compose 볼륨(`./config:/app/config:ro`, git·이미지에 안 들어감). 컨테이너 사용자(`reelsnap`)가 읽을 수 있어야 함(안 되면 config 폴더에 Everyone 읽기).
+> `server.js` 와 함께 `kids-cast.js` 도 복사할 것.
 > 스피커 찾기(mDNS)는 DSM 방화벽에 **랜 서브넷(192.168.22.0/24) 모든 포트 허용** 규칙이 있어야 됨(2026-12-10 해결 — 없으면 스피커 0개, Bonjour 5353 만으론 부족).
 > 방화벽을 못 바꾸면 대신 `kids-cast-devices.txt`(`IP[:포트] 이름 [그룹]`, git 제외)로 목록을 줄 수 있음 — 이 경우 스피커 IP 가 바뀌면 파일을 고치고 다시 빌드.
 

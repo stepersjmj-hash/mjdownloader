@@ -131,7 +131,8 @@ POST /kids/cast/routine {on,time:'HH:MM',days:[0~6],dev,devName,cat,volume?,tz,i
 GET  /kids/cast/routine → {on,time,days,dev,devName,cat,volume,count,next(ms)}
 GET  /kids/cast/media?k=키            스피커가 받아 가는 mp3 (인증 없음, 캐시에 있는 것만, Range 지원)
 ```
-- 허용 계정: 이 폴더(NAS 는 `/docker/reelsnap/`)의 `kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403
+- 허용 계정: NAS `/docker/reelsnap/config/kids-cast-allow.txt` 에 구글 메일을 한 줄씩 (또는 환경변수 `KIDS_CAST_ALLOW`, 쉼표 구분). **git 에 안 올림.** 없으면 403.
+  `config/` 는 docker-compose 볼륨(`./config:/app/config:ro`)이라 **고쳐 올리면 빌드 없이 5초 안에 반영**(로그 `[cast] 스피커 보내기 허용 계정 N개 (경로)`). config 에 없으면 예전 자리(이미지 안 `kids-cast-allow.txt`). `kids-cast-devices.txt` 도 같음
 - **DSM 방화벽 필수 설정(2026-12-10)**: 방화벽이 켜져 있으면 mDNS 응답이 0개 → 스피커 0개. 제어판 → 보안 → 방화벽에 **포트 모두 · 소스 IP 서브넷 192.168.22.0/255.255.255.0 · 허용** 규칙을 거부 규칙보다 위에 둘 것
   (Bonjour 5353 만 열면 받은 응답 5개(자기 질의)뿐 — 스피커는 질의를 보낸 임시 포트로 답하므로 랜 전체 포트를 열어야 함. 같은 규칙으로 스피커가 :3100 mp3 도 받음)
 - 방화벽을 못 바꾸는 곳의 대체: 이 폴더(NAS `/docker/reelsnap/`)의 `kids-cast-devices.txt`(git 제외)에

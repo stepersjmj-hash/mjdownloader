@@ -12,3 +12,6 @@ services:
     # 경로가 다르면 DSM File Station 에서 web 공유폴더의 실제 위치(/volumeN/web)를 확인해 고칠 것
     volumes:
       - /volume1/web/site/mjimage/kids:/kids:ro
+      # 하이쮸 스피커 설정(kids-cast-allow.txt 허용 계정 · kids-cast-devices.txt 수동 스피커 목록) — 이 폴더의 config/ 를 고치면 빌드 없이 바로 적용
+      # (파일 하나만 붙이면 SMB 로 덮어쓸 때 새 파일이 안 보이는 도커 함정이 있어 폴더째로 붙임)
+      - ./config:/app/config:ro

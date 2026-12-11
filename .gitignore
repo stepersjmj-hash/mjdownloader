@@ -14,3 +14,4 @@ node_modules/
 kids-cast-allow.txt
 kids-cast-routines.json
 kids-cast-devices.txt
+config/

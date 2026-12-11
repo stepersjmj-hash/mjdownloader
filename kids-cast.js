@@ -8,7 +8,7 @@
  *  - 소리: 서버가 유튜브(yt-dlp)·NAS 파일(ffmpeg)을 mp3 로 만들어 캐시해 두고, 스피커는 랜 주소 http://<NAS 랜 IP>:<PORT>/kids/cast/media?k=… 로 받아 감
  *    (스피커는 구글 DNS 를 써서 DDNS 주소면 공유기 헤어핀이 필요 — 랜 IP 가 더 확실). CAST_MEDIA_BASE 로 바꿀 수 있음.
  *  - 재생 목록(queue)은 서버가 들고 있다가 한 곡이 끝나면(IDLE/FINISHED) 다음 곡을 LOAD. 다음 곡 mp3 는 미리 만들어 둠.
- * 권한: 구글 로그인 토큰의 메일이 KIDS_CAST_ALLOW(쉼표 구분) 또는 kids-cast-allow.txt 에 있어야 함 — 공개 서버라 아무 구글 계정이나 집 스피커를 울리면 안 됨.
+ * 권한: 구글 로그인 토큰의 메일이 KIDS_CAST_ALLOW(쉼표 구분) 또는 config/kids-cast-allow.txt 에 있어야 함(바꾸면 빌드 없이 바로) — 공개 서버라 아무 구글 계정이나 집 스피커를 울리면 안 됨.
  */
 const dgram = require('dgram');
 const tls = require('tls');
@@ -202,11 +202,25 @@ class CastConn extends EventEmitter {
 
 // ─── 모듈 ────────────────────────────────────────────────
 module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = console.log }) {
-  // 허용 목록: 환경변수 KIDS_CAST_ALLOW 또는 이 폴더의 kids-cast-allow.txt (메일·sub, 쉼표·줄바꿈 구분, # 주석). 파일은 git 에 안 올림
-  let allowFile = '';
-  try { allowFile = fs.readFileSync(require('path').join(__dirname, 'kids-cast-allow.txt'), 'utf8').replace(/#.*$/gm, ''); } catch {}
-  const ALLOW = new Set(`${process.env.KIDS_CAST_ALLOW || ''},${allowFile}`.toLowerCase().split(/[,\s]+/).filter(Boolean));
-  log(`[cast] 스피커 보내기 허용 계정 ${ALLOW.size}개`);
+  // 설정 파일(허용 계정·수동 스피커 목록)은 config/ 폴더를 먼저 봄 — docker-compose 가 NAS 의 /docker/reelsnap/config 를 /app/config 로 붙여 두므로
+  // 거기 파일을 고쳐 올리면 빌드 없이 바로 적용(2026-12-11). 없으면 예전 자리(이 폴더, 이미지에 복사된 것)
+  const confPath = name => { const P = require('path'); const a = P.join(__dirname, 'config', name); return fs.existsSync(a) ? a : P.join(__dirname, name); };
+  // 허용 목록: 환경변수 KIDS_CAST_ALLOW + kids-cast-allow.txt (메일·sub, 쉼표·줄바꿈 구분, # 주석). 파일은 git 에 안 올림.
+  // 파일이 바뀌면(수정 시각·크기) 다시 읽음 — 5초에 한 번만 확인
+  let allowCache = { at: 0, key: '', set: new Set() };
+  function allowSet() {
+    if (Date.now() - allowCache.at < 5000) return allowCache.set;
+    const f = confPath('kids-cast-allow.txt');
+    let key = 'none', txt = '';
+    try { const st = fs.statSync(f); key = `${f}:${st.mtimeMs}:${st.size}`; if (key !== allowCache.key) txt = fs.readFileSync(f, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') log('[cast] 허용 목록 못 읽음', f, e.code || e.message); }
+    if (key !== allowCache.key) {
+      const set = new Set(`${process.env.KIDS_CAST_ALLOW || ''},${txt.replace(/#.*$/gm, '')}`.toLowerCase().split(/[,\s]+/).filter(Boolean));
+      log(`[cast] 스피커 보내기 허용 계정 ${set.size}개 (${key === 'none' ? '파일 없음' : f})`);
+      allowCache = { at: Date.now(), key, set };
+    } else allowCache.at = Date.now();
+    return allowCache.set;
+  }
+  allowSet();
   let devCache = { at: 0, list: [] }, scanning = null;
   const sessions = new Map();   // 기기 id → 세션
 
@@ -215,7 +229,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   // mDNS 로 찾은 기기와 주소:포트가 같으면 mDNS 쪽을 씀. 스피커 그룹은 대표 기기가 바뀌면 주소·포트가 바뀌므로 그때 고쳐야 함
   function manualDevices() {
     let txt = '';
-    try { txt = fs.readFileSync(require('path').join(__dirname, 'kids-cast-devices.txt'), 'utf8'); } catch { return []; }
+    try { txt = fs.readFileSync(confPath('kids-cast-devices.txt'), 'utf8'); } catch { return []; }
     const out = [];
     for (const line of txt.split(/\r?\n/)) {
       const m = /^\s*(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?\s+(.+?)\s*$/.exec(line.replace(/#.*$/, ''));
@@ -449,6 +463,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     if (pathname === '/kids/cast/media') return serveMedia(req, res, q);
     const who = await authEmail(req);
     if (!who) return json(res, 401, { error: '구글 로그인이 필요합니다' });
+    const ALLOW = allowSet();
     const ok = who.test || ALLOW.has(String(who.email || '').toLowerCase()) || ALLOW.has(String(who.sub));
     if (!ok) return json(res, 403, { error: ALLOW.size ? '이 구글 계정은 스피커를 쓸 수 없어요' : 'NAS 서버에 허용할 구글 메일(kids-cast-allow.txt)이 없어요' });
     try {

@@ -8,3 +8,4 @@ ffmpeg.exe
 Dockerfile
 docker-compose.yml
 .dockerignore
+config
