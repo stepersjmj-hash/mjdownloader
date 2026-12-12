@@ -373,28 +373,55 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
   function advance(S, dir, auto) {
     const p = nextPos(S, dir);
     if (p < 0) { S.player = 'IDLE'; S.loading = false; if (auto) log('[cast] 목록 끝'); return; }
-    playAt(S, p).catch(e => { S.error = e.message; S.loading = false; log('[cast] 재생 실패', e.message); });
+    playAt(S, p, dir).catch(e => log('[cast] 재생 실패', e.message));
   }
+  // 다음 곡 mp3 미리 만들기. PLAYING 상태는 5초마다 오므로 같은 곡은 한 번만 시도(실패한 곡을 5초마다 유튜브에 다시 묻지 않게)
   function preloadNext(S) {
     const p = nextPos(S, 1), it = S.queue[p];
-    if (it) makeMp3(it.id, it.start || 0).catch(() => {});
+    if (!it) return;
+    const k = `${it.id}@${it.start || 0}`;
+    if (S.preTried === k) return;
+    S.preTried = k;
+    makeMp3(it.id, it.start || 0).catch(e => log('[cast] 다음 곡 미리 만들기 실패:', it.title || it.id, '—', e.message));
   }
-  async function playAt(S, p) {
+  // 곡을 못 틀었을 때(2026-12-12): 예전엔 그대로 멈춰서, NAS yt-dlp 가 낡아 다음 곡 mp3 를 못 만들자 아침 루틴이 한 곡 뒤 끊겼음.
+  //  - 그 곡 문제(e.skip: mp3 를 못 만듦·스피커가 못 받음) → 1초 뒤 같은 방향의 다음 곡
+  //  - 그 밖(스피커 연결·응답 없음) → 3초 뒤 같은 곡을 다시
+  // 연속으로 MAX_SKIP 번(목록이 더 짧으면 한 바퀴) 또는 다시 틀기 3번이면 멈춤. PLAYING 이 오면 errs 는 0
+  const MAX_SKIP = 5;
+  function playFailed(S, gen, p, dir, e) {
+    S.error = e.message; S.loading = false; S.player = 'IDLE';
+    if (++S.errs >= (e.skip ? Math.min(MAX_SKIP, S.queue.length) : 3)) { log(`[cast] ${S.dev.name}: 연속 ${S.errs}번 실패 — 멈춤`); return; }
+    setTimeout(() => {
+      if (gen !== S.gen) return;   // 그 사이 다른 곡을 고르거나 멈춤
+      if (e.skip) advance(S, dir, true);
+      else playAt(S, p, dir).catch(e2 => log('[cast] 재생 실패', e2.message));
+    }, e.skip ? 1000 : 3000);
+  }
+  async function playAt(S, p, dir = 1) {
     const it = S.queue[p]; if (!it) return;
     const gen = ++S.gen;
     S.pos = p; S.loading = true; S.error = ''; S.cur = 0; S.dur = 0; S.at = Date.now(); S.player = 'BUFFERING';
     log(`[cast] ${S.dev.name} ← ${it.title || it.id}`);
-    const [{ key }, conn] = await Promise.all([makeMp3(it.id, it.start || 0), ensureApp(S)]);
-    if (gen !== S.gen) return;   // 그 사이 다른 곡을 고름
-    const base = process.env.CAST_MEDIA_BASE || `http://${conn.localAddress}:${port}`;
-    const thumb = /^[A-Za-z0-9_-]{11}$/.test(it.id) ? `https://i.ytimg.com/vi/${it.id}/hqdefault.jpg` : undefined;
-    const r = await conn.request(NS.media, {
-      type: 'LOAD', autoplay: true, currentTime: 0, ...(it.rate && it.rate !== 1 ? { playbackRate: it.rate } : {}),
-      media: { contentId: `${base}/kids/cast/media?k=${key}`, contentType: 'audio/mpeg', streamType: 'BUFFERED',
-        metadata: { metadataType: 3, title: it.title || it.id, artist: '하이쮸 플레이어', ...(thumb ? { images: [{ url: thumb }] } : {}) } },
-    }, S.transportId, 30000);
-    if (gen !== S.gen) return;
-    if (r.type === 'LOAD_FAILED' || r.type === 'LOAD_CANCELLED' || r.type === 'INVALID_REQUEST') { S.loading = false; S.player = 'IDLE'; throw new Error('스피커가 소리를 못 받았어요 (' + r.type + ')'); }
+    try {
+      let [{ key }, conn] = await Promise.all([makeMp3(it.id, it.start || 0).catch(e => { e.skip = true; throw e; }), ensureApp(S)]);
+      if (gen !== S.gen) return;   // 그 사이 다른 곡을 고름
+      if (!S.transportId || conn.closed) conn = await ensureApp(S);   // mp3 를 기다리는 사이 재생기가 닫혔거나 연결이 끊김 → 다시 띄움
+      if (gen !== S.gen) return;
+      const base = process.env.CAST_MEDIA_BASE || `http://${conn.localAddress}:${port}`;
+      const thumb = /^[A-Za-z0-9_-]{11}$/.test(it.id) ? `https://i.ytimg.com/vi/${it.id}/hqdefault.jpg` : undefined;
+      const r = await conn.request(NS.media, {
+        type: 'LOAD', autoplay: true, currentTime: 0, ...(it.rate && it.rate !== 1 ? { playbackRate: it.rate } : {}),
+        media: { contentId: `${base}/kids/cast/media?k=${key}`, contentType: 'audio/mpeg', streamType: 'BUFFERED',
+          metadata: { metadataType: 3, title: it.title || it.id, artist: '하이쮸 플레이어', ...(thumb ? { images: [{ url: thumb }] } : {}) } },
+      }, S.transportId, 30000);
+      if (gen !== S.gen) return;
+      if (r.type === 'LOAD_FAILED' || r.type === 'LOAD_CANCELLED' || r.type === 'INVALID_REQUEST') { const e = new Error('스피커가 소리를 못 받았어요 (' + r.type + ')'); e.skip = true; throw e; }
+    } catch (e) {
+      if (gen !== S.gen) return;
+      playFailed(S, gen, p, dir, e);
+      throw e;
+    }
   }
   async function mediaCmd(S, type, extra = {}) {
     if (!S.conn || !S.transportId || !S.mediaSessionId) throw new Error('스피커에서 재생 중이 아니에요');
@@ -465,7 +492,7 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
     const S = await sessionFor(rt.dev);
     if (!S) { log('[cast] 아침 루틴: 스피커를 못 찾음', rt.devName); return; }
     log(`[cast] ⏰ 아침 루틴 → ${S.dev.name} (${rt.cat || '전체'}, ${rt.items.length}곡)`);
-    S.queue = rt.items; S.loop = true;
+    S.queue = rt.items; S.loop = true; S.errs = 0;
     if (rt.volume != null) {
       try { await connect(S); await S.conn.request(NS.recv, { type: 'SET_VOLUME', volume: { level: rt.volume } }); S.volume = rt.volume; } catch (e) { log('[cast] 아침 루틴 음량 실패', e.message); }
     }
@@ -558,13 +585,14 @@ module.exports = function kidsCast({ port, makeMp3, mp3Path, authEmail, log = co
       if (pathname === '/kids/cast/play') {
         const items = cleanItems(j.items);
         if (!items.length) return json(res, 400, { error: '틀 곡이 없어요' });
-        S.queue = items; S.loop = j.loop !== false;
+        S.queue = items; S.loop = j.loop !== false; S.errs = 0;
         const pos = Math.min(Math.max(0, Math.floor(+j.pos || 0)), items.length - 1);
-        playAt(S, pos).catch(e => { S.error = e.message; S.loading = false; S.player = 'IDLE'; log('[cast] 재생 실패', e.message); });
+        playAt(S, pos).catch(e => log('[cast] 재생 실패', e.message));
         return json(res, 200, stateOf(S));
       }
       if (pathname === '/kids/cast/ctl') {
         const cmd = j.cmd;
+        if (cmd === 'next' || cmd === 'prev' || cmd === 'toggle') S.errs = 0;   // 사람이 누른 것 → 실패 횟수 새로
         if (cmd === 'next' || cmd === 'prev') advance(S, cmd === 'next' ? 1 : -1);
         else if (cmd === 'toggle') {
           if (S.player === 'PAUSED') await mediaCmd(S, 'PLAY');

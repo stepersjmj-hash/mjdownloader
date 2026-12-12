@@ -293,6 +293,9 @@ LTE/5G 등 집 외부 망에서 접속해서 Reelsnap 페이지가 뜨고 다운
 
 바이너리는 이미지에 내장되어 있으므로:
 
+> 하이쮸 스피커·아침 루틴이 한 곡만 나오고 멈추거나 '오디오 내려받기 실패 (yt-dlp)' 가 뜨면 이것부터(2026-12-12: 2026.08.19 판이 일반 영상은 되는데 키즈 영상만 전부 실패).
+> `/health` 는 정상으로 나오므로 `https://stepersjmj.synology.me:8443/audio?url=<영상 ID>` 로 직접 확인.
+
 **yt-dlp** (YouTube 추출 오류 시 최우선 업데이트):
 1. [최신 `yt-dlp_linux` 다운로드](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux)
 2. 파일명을 `yt-dlp` 로 변경
